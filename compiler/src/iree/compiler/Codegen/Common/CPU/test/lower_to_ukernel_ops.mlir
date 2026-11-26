@@ -634,6 +634,96 @@ func.func @conv_nchwc_f32f32f32(%input: tensor<1x1x16x16x16xf32>, %filter: tenso
 
 // -----
 
+// i8 x i8 -> i32: the filter inner block is [k0, c0], so k0 and c0 come from
+// filter dims 4 and 5.
+
+#map = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d4, d2 + d5, d3 + d6, d8)>
+#map1 = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d1, d4, d5, d6, d7, d8)>
+#map2 = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d1, d2, d3, d7)>
+func.func @conv_nchwc_s8s8s32(%input: tensor<1x2x16x16x4xi8>, %filter: tensor<3x2x3x3x16x4xi8>, %output: tensor<1x3x14x14x16xi32>) -> tensor<1x3x14x14x16xi32> attributes {
+  hal.executable.target = #hal.executable.target<"llvm-cpu", "xyz", {ukernels = "all", target_triple = "aarch64-xyz-xyz", cpu_features = "+neon,+dotprod"}>
+} {
+  %0 = linalg.generic {indexing_maps = [#map, #map1, #map2], iterator_types = ["parallel", "parallel", "parallel", "parallel", "reduction", "reduction", "reduction", "parallel", "reduction"]} ins(%input, %filter : tensor<1x2x16x16x4xi8>, tensor<3x2x3x3x16x4xi8>) outs(%output : tensor<1x3x14x14x16xi32>) {
+  ^bb0(%in: i8, %in_0: i8, %out: i32):
+    %1 = arith.extsi %in : i8 to i32
+    %2 = arith.extsi %in_0 : i8 to i32
+    %3 = arith.muli %1, %2 : i32
+    %4 = arith.addi %3, %out : i32
+    linalg.yield %4 : i32
+  } -> tensor<1x3x14x14x16xi32>
+  return %0 : tensor<1x3x14x14x16xi32>
+}
+// CHECK-LABEL: func @conv_nchwc_s8s8s32(
+// CHECK-SAME:     %[[INPUT:[a-zA-Z0-9]+]]: tensor<1x2x16x16x4xi8>
+// CHECK-SAME:     %[[FILTER:[a-zA-Z0-9]+]]: tensor<3x2x3x3x16x4xi8>
+// CHECK-SAME:     %[[OUTPUT:[a-zA-Z0-9]+]]: tensor<1x3x14x14x16xi32>
+//  CHECK-DAG:   %[[C1:.+]] = arith.constant 1 : index
+//  CHECK-DAG:   %[[C2:.+]] = arith.constant 2 : index
+//  CHECK-DAG:   %[[C3:.+]] = arith.constant 3 : index
+//  CHECK-DAG:   %[[C14:.+]] = arith.constant 14 : index
+//  CHECK-DAG:   %[[C16_I32:.+]] = arith.constant 16 : i32
+//  CHECK-DAG:   %[[C4_I32:.+]] = arith.constant 4 : i32
+//  CHECK-DAG:   %[[C1_I32:.+]] = arith.constant 1 : i32
+// Flag constant: 770 = 0x302 = ACCUMULATE (0x100) | ALLOW_GENERIC_FALLBACK_TILE_FUNCTION (0x200) | TYPE_S8S8S32 (0x2)
+//  CHECK-DAG:   %[[FLAGS:.+]] = arith.constant 770 : i32
+//      CHECK:   %[[MICRO_KERNEL:.+]]:2 = iree_codegen.ukernel.generic "iree_uk_conv_nchwc"
+// CHECK-SAME:       ins(%[[INPUT]], %[[FILTER]] :
+// CHECK-SAME:       outs(%[[OUTPUT]] :
+// CHECK-SAME:       (%[[C1]], %[[C3]], %[[C14]], %[[C14]], %[[C2]], %[[C3]], %[[C3]], %[[C16_I32]], %[[C4_I32]], %[[C1_I32]], %[[C1_I32]], %[[FLAGS]] :
+//      CHECK:   return %[[MICRO_KERNEL]]#0
+
+// -----
+
+// An i8 x i8 -> i32 conv generic with the [c0, k0] filter inner block of float
+// types does not match the s8s8s32 ukernel layout and is left as is.
+
+#map = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d4, d2 + d5, d3 + d6, d8)>
+#map1 = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d1, d4, d5, d6, d8, d7)>
+#map2 = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d1, d2, d3, d7)>
+func.func @negative_conv_nchwc_s8s8s32_c0k0_filter(%input: tensor<1x1x16x16x4xi8>, %filter: tensor<1x1x3x3x4x16xi8>, %output: tensor<1x1x14x14x16xi32>) -> tensor<1x1x14x14x16xi32> attributes {
+  hal.executable.target = #hal.executable.target<"llvm-cpu", "xyz", {ukernels = "all", target_triple = "aarch64-xyz-xyz", cpu_features = "+neon,+dotprod"}>
+} {
+  %0 = linalg.generic {indexing_maps = [#map, #map1, #map2], iterator_types = ["parallel", "parallel", "parallel", "parallel", "reduction", "reduction", "reduction", "parallel", "reduction"]} ins(%input, %filter : tensor<1x1x16x16x4xi8>, tensor<1x1x3x3x4x16xi8>) outs(%output : tensor<1x1x14x14x16xi32>) {
+  ^bb0(%in: i8, %in_0: i8, %out: i32):
+    %1 = arith.extsi %in : i8 to i32
+    %2 = arith.extsi %in_0 : i8 to i32
+    %3 = arith.muli %1, %2 : i32
+    %4 = arith.addi %3, %out : i32
+    linalg.yield %4 : i32
+  } -> tensor<1x1x14x14x16xi32>
+  return %0 : tensor<1x1x14x14x16xi32>
+}
+// CHECK-LABEL: func @negative_conv_nchwc_s8s8s32_c0k0_filter(
+//  CHECK-NOT:   iree_uk_conv_nchwc
+//      CHECK:   linalg.generic
+
+// -----
+
+// The s8s8s32 ukernel computes signed products, so unsigned (arith.extui)
+// conv generics are left as is.
+
+#map = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d4, d2 + d5, d3 + d6, d8)>
+#map1 = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d1, d4, d5, d6, d7, d8)>
+#map2 = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d1, d2, d3, d7)>
+func.func @negative_conv_nchwc_u8u8s32(%input: tensor<1x1x16x16x4xi8>, %filter: tensor<1x1x3x3x16x4xi8>, %output: tensor<1x1x14x14x16xi32>) -> tensor<1x1x14x14x16xi32> attributes {
+  hal.executable.target = #hal.executable.target<"llvm-cpu", "xyz", {ukernels = "all", target_triple = "aarch64-xyz-xyz", cpu_features = "+neon,+dotprod"}>
+} {
+  %0 = linalg.generic {indexing_maps = [#map, #map1, #map2], iterator_types = ["parallel", "parallel", "parallel", "parallel", "reduction", "reduction", "reduction", "parallel", "reduction"]} ins(%input, %filter : tensor<1x1x16x16x4xi8>, tensor<1x1x3x3x16x4xi8>) outs(%output : tensor<1x1x14x14x16xi32>) {
+  ^bb0(%in: i8, %in_0: i8, %out: i32):
+    %1 = arith.extui %in : i8 to i32
+    %2 = arith.extui %in_0 : i8 to i32
+    %3 = arith.muli %1, %2 : i32
+    %4 = arith.addi %3, %out : i32
+    linalg.yield %4 : i32
+  } -> tensor<1x1x14x14x16xi32>
+  return %0 : tensor<1x1x14x14x16xi32>
+}
+// CHECK-LABEL: func @negative_conv_nchwc_u8u8s32(
+//  CHECK-NOT:   iree_uk_conv_nchwc
+//      CHECK:   linalg.generic
+
+// -----
+
 // Zero-initialized accumulator: the linalg.fill is folded away and the ukernel
 // writes a fresh buffer.
 
