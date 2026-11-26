@@ -532,6 +532,12 @@ getEncodingInfoForMatmul(Encoding::EncodingAttr encoding,
   return encodingInfo;
 }
 
+bool usesK0C0ConvFilterLayout(TypeRange elementTypes) {
+  return elementTypes.size() == 3 && elementTypes[0].isSignlessInteger(8) &&
+         elementTypes[1].isSignlessInteger(8) &&
+         elementTypes[2].isSignlessInteger(32);
+}
+
 FailureOr<MaterializeEncodingInfo>
 getEncodingInfoForConv(Encoding::EncodingAttr encoding, TileOCxIC tile) {
   int64_t operandIdx = encoding.getOperandIndex().getInt();
@@ -634,8 +640,13 @@ getEncodingInfoForConv(Encoding::EncodingAttr encoding, TileOCxIC tile) {
     canonicalOrder.append(flPos);
 
     info.outerDimsPerm = canonicalOrder;
-    info.innerDimsPos = {icPos[0], ocPos[0]};
-    info.innerTileSizes = {tile.IC, tile.OC};
+    if (usesK0C0ConvFilterLayout(encoding.getElementTypesArray())) {
+      info.innerDimsPos = {ocPos[0], icPos[0]};
+      info.innerTileSizes = {tile.OC, tile.IC};
+    } else {
+      info.innerDimsPos = {icPos[0], ocPos[0]};
+      info.innerTileSizes = {tile.IC, tile.OC};
+    }
   } else if (operandIdx == Encoding::CONV_OUT) {
     if (ocPos.empty()) {
       return failure();
@@ -660,7 +671,8 @@ getEncodingInfoForConv(Encoding::EncodingAttr encoding, TileOCxIC tile) {
 
 DataTiledConvIterationSpace
 getDataTiledConvIterationSpace(MLIRContext *ctx, ArrayRef<int64_t> strides,
-                               ArrayRef<int64_t> dilations) {
+                               ArrayRef<int64_t> dilations,
+                               bool k0c0FilterLayout) {
   assert(strides.size() == 2 && dilations.size() == 2 &&
          "expected 2D convolution strides/dilations");
   AffineExpr e0, e1, e2, e3, e4, e5, e6, e7, e8;
@@ -673,8 +685,10 @@ getDataTiledConvIterationSpace(MLIRContext *ctx, ArrayRef<int64_t> strides,
                      {e0, e4, e2 * strides[0] + e5 * dilations[0],
                       e3 * strides[1] + e6 * dilations[1], e8},
                      ctx),
-      // filter: [OC/k0, IC/c0, FH, FW, c0, k0]
-      AffineMap::get(9, 0, {e1, e4, e5, e6, e8, e7}, ctx),
+      // filter: [OC/k0, IC/c0, FH, FW, k0, c0] or [OC/k0, IC/c0, FH, FW, c0,
+      // k0]
+      k0c0FilterLayout ? AffineMap::get(9, 0, {e1, e4, e5, e6, e7, e8}, ctx)
+                       : AffineMap::get(9, 0, {e1, e4, e5, e6, e8, e7}, ctx),
       // output: [N, OC/k0, OH, OW, k0]
       AffineMap::get(9, 0, {e0, e1, e2, e3, e7}, ctx),
   };
@@ -735,20 +749,39 @@ bool isDataTiledConvGeneric(Operation *op) {
   }
 
   // Require the maps and iterator types to be exactly what the encoding
-  // materialization emits for this op's strides/dilations.
+  // materialization emits for this op's strides/dilations and element types.
+  SmallVector<Type> elementTypes = {inputType.getElementType(),
+                                    filterType.getElementType(),
+                                    outputType.getElementType()};
   DataTiledConvIterationSpace space = getDataTiledConvIterationSpace(
-      genericOp.getContext(), cDims->strides, cDims->dilations);
+      genericOp.getContext(), cDims->strides, cDims->dilations,
+      usesK0C0ConvFilterLayout(elementTypes));
   if (genericOp.getIndexingMapsArray() != space.indexingMaps ||
       genericOp.getIteratorTypesArray() != space.iteratorTypes) {
     return false;
   }
 
+  Block &body = *genericOp.getBlock();
+  if (isa<FloatType>(outputType.getElementType())) {
+    return linalg::detail::isContractionBody(
+        body,
+        [](Operation *mul, Operation *add) {
+          return isa<arith::MulFOp>(mul) && isa<arith::AddFOp>(add);
+        },
+        llvm::nulls());
+  }
+  // isContractionBody looks through any unary op, which would accept an
+  // unsigned conv (arith.extui), so also require that the only other ops
+  // are sign extensions, as emitted by the encoding materialization.
   return linalg::detail::isContractionBody(
-      *genericOp.getBlock(),
-      [](Operation *mul, Operation *add) {
-        return isa<arith::MulFOp>(mul) && isa<arith::AddFOp>(add);
-      },
-      llvm::nulls());
+             body,
+             [](Operation *mul, Operation *add) {
+               return isa<arith::MulIOp>(mul) && isa<arith::AddIOp>(add);
+             },
+             llvm::nulls()) &&
+         llvm::all_of(body.without_terminator(), [](Operation &op) {
+           return isa<arith::ExtSIOp, arith::MulIOp, arith::AddIOp>(op);
+         });
 }
 
 } // namespace mlir::iree_compiler::IREE::Codegen

@@ -136,6 +136,13 @@ struct TileOCxIC {
 FailureOr<MaterializeEncodingInfo>
 getEncodingInfoForConv(Encoding::EncodingAttr encoding, TileOCxIC tile);
 
+/// Returns true if the packed filter of a convolution with the given (input,
+/// filter, output) element types has the inner block [k0, c0] instead of
+/// [c0, k0]. This is the case for i8 x i8 -> i32, so that kernels can reduce
+/// over c0 with dot-product instructions on plain vector loads of the filter.
+/// The conv_nchwc ukernels expect the same layouts.
+bool usesK0C0ConvFilterLayout(TypeRange elementTypes);
+
 //===---------------------------------------------------------------------===//
 // Data-tiled convolution utilities.
 //===---------------------------------------------------------------------===//
@@ -147,12 +154,13 @@ getEncodingInfoForConv(Encoding::EncodingAttr encoding, TileOCxIC tile);
 ///   Loop dims: (n, oc_outer, oh, ow, ic_outer, fh, fw, oc_inner, ic_inner)
 ///               d0  d1        d2  d3  d4        d5  d6  d7        d8
 ///   input:  -> (d0, d4, d2*sH + d5*dH, d3*sW + d6*dW, d8)
-///   filter: -> (d1, d4, d5, d6, d8, d7)
+///   filter: -> (d1, d4, d5, d6, d8, d7), or (d1, d4, d5, d6, d7, d8) for the
+///              [k0, c0] filter layout (see usesK0C0ConvFilterLayout)
 ///   output: -> (d0, d1, d2, d3, d7)
 ///
 /// corresponding to packed operand layouts:
 ///   input:  [N, IC/c0, H, W, c0]
-///   filter: [OC/k0, IC/c0, FH, FW, c0, k0]
+///   filter: [OC/k0, IC/c0, FH, FW, c0, k0] or [OC/k0, IC/c0, FH, FW, k0, c0]
 ///   output: [N, OC/k0, OH, OW, k0]
 struct DataTiledConvIterationSpace {
   SmallVector<AffineMap> indexingMaps;
@@ -160,14 +168,16 @@ struct DataTiledConvIterationSpace {
 };
 
 /// Returns the indexing maps and iterator types for a data-tiled 2D
-/// convolution with the given strides and dilations.
+/// convolution with the given strides, dilations, and filter layout.
 DataTiledConvIterationSpace
 getDataTiledConvIterationSpace(MLIRContext *ctx, ArrayRef<int64_t> strides,
-                               ArrayRef<int64_t> dilations);
+                               ArrayRef<int64_t> dilations,
+                               bool k0c0FilterLayout);
 
 /// Returns true if `op` is a 9D data-tiled convolution generic emitted by
 /// encoding materialization (matched by iterator types, operand ranks,
-/// indexing maps, and multiply-accumulate body).
+/// indexing maps for the filter layout of its element types, and
+/// multiply-accumulate body). Integer bodies must sign-extend their inputs.
 bool isDataTiledConvGeneric(Operation *op);
 
 } // namespace mlir::iree_compiler::IREE::Codegen

@@ -296,6 +296,10 @@ matchDAGForUKernel(RewriterBase &rewriter, linalg::GenericOp op,
   uint32_t flags = 0;
   if (inElem.isF32() && filterElem.isF32() && outElem.isF32()) {
     flags = IREE_UK_FLAG_CONV_NCHWC_TYPE_F32F32F32;
+  } else if (inElem.isSignlessInteger(8) && filterElem.isSignlessInteger(8) &&
+             outElem.isSignlessInteger(32)) {
+    // isDataTiledConvGeneric() guarantees a sign-extending body.
+    flags = IREE_UK_FLAG_CONV_NCHWC_TYPE_S8S8S32;
   } else {
     return rewriter.notifyMatchFailure(op,
                                        "unsupported conv_nchwc element types");
@@ -333,16 +337,21 @@ matchDAGForUKernel(RewriterBase &rewriter, linalg::GenericOp op,
     return tensor::DimOp::create(rewriter, loc, v, d);
   };
 
-  // isDataTiledConvGeneric() guarantees the canonical operand layouts.
+  // isDataTiledConvGeneric() guarantees the canonical operand layouts, with
+  // the filter inner block ordered as usesK0C0ConvFilterLayout() says.
+  bool k0c0FilterLayout =
+      IREE::Codegen::usesK0C0ConvFilterLayout({inElem, filterElem, outElem});
   Value n = dimAsIndex(input, 0);
   Value icOuter = dimAsIndex(input, 1);
   Value ocOuter = dimAsIndex(filter, 0);
   Value fh = dimAsIndex(filter, 2);
   Value fw = dimAsIndex(filter, 3);
-  Value k0 = arith::IndexCastOp::create(rewriter, loc, rewriter.getI32Type(),
-                                        dimAsIndex(filter, 5));
-  Value c0 = arith::IndexCastOp::create(rewriter, loc, rewriter.getI32Type(),
-                                        dimAsIndex(filter, 4));
+  Value k0 =
+      arith::IndexCastOp::create(rewriter, loc, rewriter.getI32Type(),
+                                 dimAsIndex(filter, k0c0FilterLayout ? 4 : 5));
+  Value c0 =
+      arith::IndexCastOp::create(rewriter, loc, rewriter.getI32Type(),
+                                 dimAsIndex(filter, k0c0FilterLayout ? 5 : 4));
   Value oh = dimAsIndex(output, 2);
   Value ow = dimAsIndex(output, 3);
 
@@ -370,7 +379,7 @@ matchDAGForUKernel(RewriterBase &rewriter, linalg::GenericOp op,
   // they don't require runtime strides; the remaining iterated dims need one.
   //   input  [N, IC/c0, H, W, c0]:                 strides of dims 0, 1, 2 ->
   //     (input_stride_n, input_stride_ic_outer, input_stride_h)
-  //   filter [OC/k0, IC/c0, FH, FW, c0, k0]:       strides of dims 0, 1, 2 ->
+  //   filter [OC/k0, IC/c0, FH, FW, c0|k0, k0|c0]: strides of dims 0, 1, 2 ->
   //     (filter_stride_oc_outer, filter_stride_ic_outer, filter_stride_fh)
   //   output [N, OC/k0, OH, OW, k0]:               strides of dims 0, 1, 2 ->
   //     (output_stride_n, output_stride_oc_outer, output_stride_oh)

@@ -57,6 +57,7 @@
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/TypeUtilities.h"
 
 #define DEBUG_TYPE "iree-codegen-materialize-encoding"
 
@@ -1087,17 +1088,38 @@ buildDataTiledConvOp(OpBuilder &builder, Location loc, Value packedInput,
                      Value packedFilter, Value packedOutput,
                      ArrayRef<int64_t> strides, ArrayRef<int64_t> dilations) {
   auto outputType = cast<RankedTensorType>(packedOutput.getType());
+  Type outElemType = outputType.getElementType();
+  SmallVector<Type> elementTypes = {getElementTypeOrSelf(packedInput),
+                                    getElementTypeOrSelf(packedFilter),
+                                    outElemType};
   IREE::Codegen::DataTiledConvIterationSpace space =
-      IREE::Codegen::getDataTiledConvIterationSpace(builder.getContext(),
-                                                    strides, dilations);
+      IREE::Codegen::getDataTiledConvIterationSpace(
+          builder.getContext(), strides, dilations,
+          IREE::Codegen::usesK0C0ConvFilterLayout(elementTypes));
   return linalg::GenericOp::create(
       builder, loc, outputType,
       /*inputs=*/ValueRange{packedInput, packedFilter},
       /*outputs=*/ValueRange{packedOutput}, space.indexingMaps,
-      space.iteratorTypes, [](OpBuilder &b, Location l, ValueRange args) {
-        Value mul = arith::MulFOp::create(b, l, args[0], args[1]);
-        Value add = arith::AddFOp::create(b, l, mul, args[2]);
-        linalg::YieldOp::create(b, l, add);
+      space.iteratorTypes,
+      [outElemType](OpBuilder &b, Location l, ValueRange args) {
+        Value result;
+        if (isa<FloatType>(outElemType)) {
+          Value mul = arith::MulFOp::create(b, l, args[0], args[1]);
+          result = arith::AddFOp::create(b, l, mul, args[2]);
+        } else {
+          // Integer convolutions are signed, like linalg named convolutions on
+          // signless integers.
+          auto extend = [&](Value v) -> Value {
+            if (v.getType() == outElemType) {
+              return v;
+            }
+            return arith::ExtSIOp::create(b, l, outElemType, v);
+          };
+          Value mul =
+              arith::MulIOp::create(b, l, extend(args[0]), extend(args[1]));
+          result = arith::AddIOp::create(b, l, mul, args[2]);
+        }
+        linalg::YieldOp::create(b, l, result);
       });
 }
 
@@ -1105,7 +1127,8 @@ buildDataTiledConvOp(OpBuilder &builder, Location loc, Value packedInput,
 ///
 /// Builds a 9-D linalg.generic over the packed operands:
 ///   input:  [N, IC/c0, H, W, c0]
-///   filter: [OC/k0, IC/c0, FH, FW, c0, k0]
+///   filter: [OC/k0, IC/c0, FH, FW, c0, k0], or [OC/k0, IC/c0, FH, FW, k0, c0]
+///           for i8 x i8 -> i32 (see usesK0C0ConvFilterLayout)
 ///   output: [N, OC/k0, OH, OW, k0]
 Operation *lowerConvolutionOpWithEncoding(
     OpBuilder &builder, linalg::LinalgOp linalgOp, ValueRange operands,
@@ -1614,10 +1637,16 @@ static SmallVector<TileOCxIC> enumerateConvTileArm64(TypeRange elementTypes,
   Type inputElem = elementTypes[0];
   Type filterElem = elementTypes[1];
   Type outputElem = elementTypes[2];
-  // Only fp32 is currently supported; the tile shape and
-  // the ukernel are specific to 32-bit float lanes.
   if (inputElem.isF32() && filterElem.isF32() && outputElem.isF32()) {
     return {TileOCxIC{8, 8}}; // Aim to use FMLA (neon).
+  }
+  if (inputElem.isSignlessInteger(8) && filterElem.isSignlessInteger(8) &&
+      outputElem.isSignlessInteger(32)) {
+    if (hasFeature(config, "+dotprod")) {
+      // Aim to use SDOT: IC = 4 is the SDOT reduction width, so every 16 bytes
+      // of the [OC = 16, IC = 4] filter block are one SDOT operand.
+      return {TileOCxIC{16, 4}};
+    }
   }
 
   // Fallback - no architecture-optimized tile size for this case.
