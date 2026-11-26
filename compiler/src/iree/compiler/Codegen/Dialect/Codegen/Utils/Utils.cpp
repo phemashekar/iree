@@ -634,8 +634,16 @@ getEncodingInfoForConv(Encoding::EncodingAttr encoding, TileOCxIC tile) {
     canonicalOrder.append(flPos);
 
     info.outerDimsPerm = canonicalOrder;
-    info.innerDimsPos = {icPos[0], ocPos[0]};
-    info.innerTileSizes = {tile.IC, tile.OC};
+    switch (tile.filterInnerBlock) {
+    case ConvFilterInnerBlock::C0K0:
+      info.innerDimsPos = {icPos[0], ocPos[0]};
+      info.innerTileSizes = {tile.IC, tile.OC};
+      break;
+    case ConvFilterInnerBlock::K0C0:
+      info.innerDimsPos = {ocPos[0], icPos[0]};
+      info.innerTileSizes = {tile.OC, tile.IC};
+      break;
+    }
   } else if (operandIdx == Encoding::CONV_OUT) {
     if (ocPos.empty()) {
       return failure();
@@ -658,13 +666,39 @@ getEncodingInfoForConv(Encoding::EncodingAttr encoding, TileOCxIC tile) {
   return info;
 }
 
+ConvFilterInnerBlock
+getConvFilterInnerBlock(const MaterializeEncodingInfo &filterInfo) {
+  assert(filterInfo.innerDimsPos.size() == 2 &&
+         filterInfo.outerDimsPerm.size() >= 2 &&
+         "expected the encoding info of a convolution filter");
+  // The outer dims start with [OC, IC], so the first inner dim is k0 if it
+  // tiles the first outer dim.
+  return filterInfo.innerDimsPos[0] == filterInfo.outerDimsPerm[0]
+             ? ConvFilterInnerBlock::K0C0
+             : ConvFilterInnerBlock::C0K0;
+}
+
 DataTiledConvIterationSpace
 getDataTiledConvIterationSpace(MLIRContext *ctx, ArrayRef<int64_t> strides,
-                               ArrayRef<int64_t> dilations) {
+                               ArrayRef<int64_t> dilations,
+                               ConvFilterInnerBlock filterInnerBlock) {
   assert(strides.size() == 2 && dilations.size() == 2 &&
          "expected 2D convolution strides/dilations");
   AffineExpr e0, e1, e2, e3, e4, e5, e6, e7, e8;
   bindDims(ctx, e0, e1, e2, e3, e4, e5, e6, e7, e8);
+
+  // e7 is oc_inner (k0) and e8 is ic_inner (c0).
+  AffineExpr filterInner0, filterInner1;
+  switch (filterInnerBlock) {
+  case ConvFilterInnerBlock::C0K0:
+    filterInner0 = e8;
+    filterInner1 = e7;
+    break;
+  case ConvFilterInnerBlock::K0C0:
+    filterInner0 = e7;
+    filterInner1 = e8;
+    break;
+  }
 
   DataTiledConvIterationSpace space;
   space.indexingMaps = {
@@ -673,8 +707,8 @@ getDataTiledConvIterationSpace(MLIRContext *ctx, ArrayRef<int64_t> strides,
                      {e0, e4, e2 * strides[0] + e5 * dilations[0],
                       e3 * strides[1] + e6 * dilations[1], e8},
                      ctx),
-      // filter: [OC/k0, IC/c0, FH, FW, c0, k0]
-      AffineMap::get(9, 0, {e1, e4, e5, e6, e8, e7}, ctx),
+      // filter: [OC/k0, IC/c0, FH, FW, <inner block>]
+      AffineMap::get(9, 0, {e1, e4, e5, e6, filterInner0, filterInner1}, ctx),
       // output: [N, OC/k0, OH, OW, k0]
       AffineMap::get(9, 0, {e0, e1, e2, e3, e7}, ctx),
   };
@@ -696,10 +730,11 @@ getDataTiledConvIterationSpace(MLIRContext *ctx, ArrayRef<int64_t> strides,
 /// materialization, identified by its iterator types [P,P,P,P, R,R,R, P,R],
 /// operand ranks (input 5, filter 6, output 5), indexing maps, and
 /// multiply-accumulate body.
-bool isDataTiledConvGeneric(Operation *op) {
+std::optional<ConvFilterInnerBlock>
+getDataTiledConvFilterInnerBlock(Operation *op) {
   auto genericOp = dyn_cast<linalg::GenericOp>(op);
   if (!genericOp) {
-    return false;
+    return std::nullopt;
   }
   using IT = utils::IteratorType;
   SmallVector<IT> iterTypes = genericOp.getIteratorTypesArray();
@@ -707,11 +742,11 @@ bool isDataTiledConvGeneric(Operation *op) {
                               IT::parallel,  IT::reduction, IT::reduction,
                               IT::reduction, IT::parallel,  IT::reduction};
   if (iterTypes.size() != 9 || !llvm::equal(iterTypes, expected)) {
-    return false;
+    return std::nullopt;
   }
 
   if (genericOp.getNumDpsInputs() != 2 || genericOp.getNumDpsInits() != 1) {
-    return false;
+    return std::nullopt;
   }
   auto inputType = dyn_cast<RankedTensorType>(
       genericOp.getDpsInputOperand(0)->get().getType());
@@ -720,35 +755,70 @@ bool isDataTiledConvGeneric(Operation *op) {
   auto outputType = dyn_cast<RankedTensorType>(
       genericOp.getDpsInitOperand(0)->get().getType());
   if (!inputType || !filterType || !outputType) {
-    return false;
+    return std::nullopt;
   }
   if (inputType.getRank() != 5 || filterType.getRank() != 6 ||
       outputType.getRank() != 5) {
-    return false;
+    return std::nullopt;
   }
 
   FailureOr<linalg::ConvolutionDimensions> cDims =
       linalg::inferConvolutionDims(genericOp);
   if (failed(cDims) || cDims->strides.size() != 2 ||
       cDims->dilations.size() != 2) {
-    return false;
+    return std::nullopt;
   }
 
   // Require the maps and iterator types to be exactly what the encoding
-  // materialization emits for this op's strides/dilations.
-  DataTiledConvIterationSpace space = getDataTiledConvIterationSpace(
-      genericOp.getContext(), cDims->strides, cDims->dilations);
-  if (genericOp.getIndexingMapsArray() != space.indexingMaps ||
-      genericOp.getIteratorTypesArray() != space.iteratorTypes) {
-    return false;
+  // materialization emits for this op's strides/dilations, with either filter
+  // inner block.
+  std::optional<ConvFilterInnerBlock> filterInnerBlock;
+  for (ConvFilterInnerBlock candidate :
+       {ConvFilterInnerBlock::C0K0, ConvFilterInnerBlock::K0C0}) {
+    DataTiledConvIterationSpace space = getDataTiledConvIterationSpace(
+        genericOp.getContext(), cDims->strides, cDims->dilations, candidate);
+    if (genericOp.getIndexingMapsArray() == space.indexingMaps &&
+        genericOp.getIteratorTypesArray() == space.iteratorTypes) {
+      filterInnerBlock = candidate;
+      break;
+    }
+  }
+  if (!filterInnerBlock) {
+    return std::nullopt;
   }
 
-  return linalg::detail::isContractionBody(
-      *genericOp.getBlock(),
-      [](Operation *mul, Operation *add) {
-        return isa<arith::MulFOp>(mul) && isa<arith::AddFOp>(add);
-      },
-      llvm::nulls());
+  Block &body = *genericOp.getBlock();
+  bool isConvBody;
+  if (isa<FloatType>(outputType.getElementType())) {
+    isConvBody = linalg::detail::isContractionBody(
+        body,
+        [](Operation *mul, Operation *add) {
+          return isa<arith::MulFOp>(mul) && isa<arith::AddFOp>(add);
+        },
+        llvm::nulls());
+  } else {
+    // isContractionBody looks through any unary op, which would accept an
+    // unsigned conv (arith.extui), so also require that the only other ops
+    // are sign extensions, as emitted by the encoding materialization.
+    isConvBody =
+        linalg::detail::isContractionBody(
+            body,
+            [](Operation *mul, Operation *add) {
+              return isa<arith::MulIOp>(mul) && isa<arith::AddIOp>(add);
+            },
+            llvm::nulls()) &&
+        llvm::all_of(body.without_terminator(), [](Operation &op) {
+          return isa<arith::ExtSIOp, arith::MulIOp, arith::AddIOp>(op);
+        });
+  }
+  if (!isConvBody) {
+    return std::nullopt;
+  }
+  return filterInnerBlock;
+}
+
+bool isDataTiledConvGeneric(Operation *op) {
+  return getDataTiledConvFilterInnerBlock(op).has_value();
 }
 
 } // namespace mlir::iree_compiler::IREE::Codegen
