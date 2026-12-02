@@ -255,12 +255,47 @@ static void iree_uk_test_conv_nchwc_for_shape_params(
   free(actual_out_buffer);
 }
 
+typedef struct iree_uk_test_conv_shape_t {
+  int N, OC_outer, OH, OW, IC_outer, FH, FW, sH, sW;
+} iree_uk_test_conv_shape_t;
+
+static void iree_uk_test_conv_nchwc_for_shape(
+    iree_uk_test_t* test, const void* src_params,
+    const iree_uk_test_conv_shape_t* s) {
+  iree_uk_conv_nchwc_params_t params;
+  memcpy(&params, src_params, sizeof params);
+  params.cpu_data = iree_uk_test_cpu_data(test);
+  if (!(params.flags &
+        IREE_UK_FLAG_CONV_NCHWC_ALLOW_GENERIC_FALLBACK_TILE_FUNCTION)) {
+    if (!(iree_uk_conv_nchwc_info_p(&params) &
+          IREE_UK_FLAG_CONV_NCHWC_INFO_HAVE_ARCHITECTURE_SPECIFIC_TILE_FUNCTION)) {
+      IREE_UK_ASSERT(0 &&
+                     "No architecture-specific tile function available "
+                     "for this case or missing CPU features, which should "
+                     "have been handled earlier.");
+      IREE_UK_TEST_FAIL(test);
+    }
+  }
+  params.N = s->N;
+  params.OC_outer = s->OC_outer;
+  params.OH = s->OH;
+  params.OW = s->OW;
+  params.IC_outer = s->IC_outer;
+  params.FH = s->FH;
+  params.FW = s->FW;
+  params.stride_h = s->sH;
+  params.stride_w = s->sW;
+  const iree_uk_uint32_t base_flags = params.flags;
+  for (int accumulate = 0; accumulate <= 1; ++accumulate) {
+    params.flags = base_flags;
+    if (accumulate) params.flags |= IREE_UK_FLAG_CONV_NCHWC_ACCUMULATE;
+    iree_uk_test_conv_nchwc_for_shape_params(test, &params);
+  }
+}
+
 static void iree_uk_test_conv_nchwc_for_tile_params(iree_uk_test_t* test,
                                                     const void* src_params) {
-  typedef struct conv_shape_t {
-    int N, OC_outer, OH, OW, IC_outer, FH, FW, sH, sW;
-  } conv_shape_t;
-  const conv_shape_t shapes[] = {
+  const iree_uk_test_conv_shape_t shapes[] = {
       // An output extent is 0, so exit early.
       {0, 1, 3, 3, 1, 3, 3, 1, 1},  // N = 0
       {1, 0, 3, 3, 1, 3, 3, 1, 1},  // OC_outer = 0
@@ -286,35 +321,14 @@ static void iree_uk_test_conv_nchwc_for_tile_params(iree_uk_test_t* test,
       {1, 2, 2, 12, 9, 3, 3, 1, 1},
   };
   for (int i = 0; i < (int)IREE_ARRAYSIZE(shapes); ++i) {
-    iree_uk_conv_nchwc_params_t params;
-    memcpy(&params, src_params, sizeof params);
-    params.cpu_data = iree_uk_test_cpu_data(test);
-    if (!(params.flags &
-          IREE_UK_FLAG_CONV_NCHWC_ALLOW_GENERIC_FALLBACK_TILE_FUNCTION)) {
-      if (!(iree_uk_conv_nchwc_info_p(&params) &
-            IREE_UK_FLAG_CONV_NCHWC_INFO_HAVE_ARCHITECTURE_SPECIFIC_TILE_FUNCTION)) {
-        IREE_UK_ASSERT(0 &&
-                       "No architecture-specific tile function available "
-                       "for this case or missing CPU features, which should "
-                       "have been handled earlier.");
-        IREE_UK_TEST_FAIL(test);
-      }
-    }
-    conv_shape_t s = shapes[i];
-    params.N = s.N;
-    params.OC_outer = s.OC_outer;
-    params.OH = s.OH;
-    params.OW = s.OW;
-    params.IC_outer = s.IC_outer;
-    params.FH = s.FH;
-    params.FW = s.FW;
-    params.stride_h = s.sH;
-    params.stride_w = s.sW;
-    const iree_uk_uint32_t base_flags = params.flags;
-    for (int accumulate = 0; accumulate <= 1; ++accumulate) {
-      params.flags = base_flags;
-      if (accumulate) params.flags |= IREE_UK_FLAG_CONV_NCHWC_ACCUMULATE;
-      iree_uk_test_conv_nchwc_for_shape_params(test, &params);
+    iree_uk_test_conv_nchwc_for_shape(test, src_params, &shapes[i]);
+  }
+  // Every output width up to two 16-wide tiles plus one, so that each tile
+  // function sees every right-edge tail width, with unit and non-unit stride.
+  for (int ow = 1; ow <= 33; ++ow) {
+    for (int sw = 1; sw <= 2; ++sw) {
+      const iree_uk_test_conv_shape_t s = {1, 1, 2, ow, 2, 3, 3, 1, sw};
+      iree_uk_test_conv_nchwc_for_shape(test, src_params, &s);
     }
   }
 }
