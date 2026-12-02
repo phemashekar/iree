@@ -188,3 +188,48 @@ module {
 // CHECK:                   vector.fma
 
 // CHECK-NOT: scf.for
+
+// -----
+
+// Data-tiled conv lowered to the conv_nchwc ukernel: with loop peeling enabled,
+// OW = 36 splits into a loop of full 16-wide ukernel calls and one static
+// 4-wide tail call. The input window of a call is OW + KW - 1 wide.
+
+#pipeline_layout = #hal.pipeline.layout<bindings = [
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>
+]>
+#config = #iree_cpu.lowering_config<distribution = [0, 0, 1, 0, 0, 0, 0, 0, 0], vector_common_parallel = [1, 1, 1, 16, 0, 0, 0, 16, 0], vector_reduction = [0, 0, 0, 0, 1, 1, 1, 0, 16]>
+#translation = #iree_codegen.translation_info<pipeline = #iree_cpu.pipeline<Mmt4dTilingExpert>, {enable_loop_peeling}>
+#executable_target_embedded_elf_x86_64_ = #hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {cpu_features = "+avx512f", data_layout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128", native_vector_size = 16 : index, target_triple = "x86_64-unknown-linux-gnu", ukernels = "conv_nchwc"}>
+#map = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d4, d2 + d5, d3 + d6, d8)>
+#map1 = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d1, d4, d5, d6, d8, d7)>
+#map2 = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d1, d2, d3, d7)>
+func.func @peel_conv_nchwc_ukernel_ow() attributes {hal.executable.target = #executable_target_embedded_elf_x86_64_, translation_info = #translation} {
+  %0 = hal.interface.binding.subspan layout(#pipeline_layout) binding(0) : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x1x4x38x16xf32>>
+  %1 = hal.interface.binding.subspan layout(#pipeline_layout) binding(1) : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x1x3x3x16x16xf32>>
+  %2 = hal.interface.binding.subspan layout(#pipeline_layout) binding(2) : !iree_tensor_ext.dispatch.tensor<readwrite:tensor<1x1x2x36x16xf32>>
+  %3 = iree_tensor_ext.dispatch.tensor.load %0, offsets = [0, 0, 0, 0, 0], sizes = [1, 1, 4, 38, 16], strides = [1, 1, 1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x1x4x38x16xf32>> -> tensor<1x1x4x38x16xf32>
+  %4 = iree_tensor_ext.dispatch.tensor.load %1, offsets = [0, 0, 0, 0, 0, 0], sizes = [1, 1, 3, 3, 16, 16], strides = [1, 1, 1, 1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x1x3x3x16x16xf32>> -> tensor<1x1x3x3x16x16xf32>
+  %5 = iree_tensor_ext.dispatch.tensor.load %2, offsets = [0, 0, 0, 0, 0], sizes = [1, 1, 2, 36, 16], strides = [1, 1, 1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readwrite:tensor<1x1x2x36x16xf32>> -> tensor<1x1x2x36x16xf32>
+  %6 = linalg.generic {indexing_maps = [#map, #map1, #map2], iterator_types = ["parallel", "parallel", "parallel", "parallel", "reduction", "reduction", "reduction", "parallel", "reduction"]} ins(%3, %4 : tensor<1x1x4x38x16xf32>, tensor<1x1x3x3x16x16xf32>) outs(%5 : tensor<1x1x2x36x16xf32>) attrs = {lowering_config = #config} {
+  ^bb0(%in: f32, %in_0: f32, %out: f32):
+    %7 = arith.mulf %in, %in_0 : f32
+    %8 = arith.addf %7, %out : f32
+    linalg.yield %8 : f32
+  } -> tensor<1x1x2x36x16xf32>
+  iree_tensor_ext.dispatch.tensor.store %6, %2, offsets = [0, 0, 0, 0, 0], sizes = [1, 1, 2, 36, 16], strides = [1, 1, 1, 1, 1] : tensor<1x1x2x36x16xf32> -> !iree_tensor_ext.dispatch.tensor<readwrite:tensor<1x1x2x36x16xf32>>
+  return
+}
+
+// CHECK-LABEL: func.func @peel_conv_nchwc_ukernel_ow()
+// CHECK-NOT:     memref.alloca
+// CHECK:         scf.for
+// CHECK:           iree_codegen.ukernel.generic "iree_uk_conv_nchwc"
+// CHECK-SAME:        ins(%{{.+}}, %{{.+}} : memref<1x1x3x18x16xf32
+// CHECK-SAME:        outs(%{{.+}} : memref<1x1x1x16x16xf32
+// CHECK:         iree_codegen.ukernel.generic "iree_uk_conv_nchwc"
+// CHECK-SAME:      ins(%{{.+}}, %{{.+}} : memref<1x1x3x6x16xf32
+// CHECK-SAME:      outs(%{{.+}} : memref<1x1x1x4x16xf32
+// CHECK-NOT:     iree_codegen.ukernel.generic

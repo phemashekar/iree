@@ -339,6 +339,12 @@ void addMmt4dTilingExpertPassPipeline(
 
   funcPassManager.addPass(createLLVMCPUTileAndFuseProducerConsumerPass(
       IREE::CPU::TilingLevel::VectorCommonParallelTiles));
+  // Peel the partial vector tiles, so that both the main loop and the
+  // remainder have static tile sizes before the ukernel lowering.
+  if (pipelineOpt.enablePeeling) {
+    funcPassManager.addPass(iree_compiler::createForallToForPass());
+    funcPassManager.addPass(createLLVMCPUPeelPass());
+  }
   // The below two passes are nop if the "mmt4d" is explicitly excluded in the
   // ukernels attribute.
   funcPassManager.addPass(createCPUPrepareUkernelsPass());
