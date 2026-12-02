@@ -102,15 +102,33 @@ void iree_uk_conv_nchwc_tile_f32f32f32_16x16x16_x86_64_avx512_base(
   float* IREE_UK_RESTRICT out_ptr = (float*)output_panel;
   const float* IREE_UK_RESTRICT in_ptr = (const float*)input_panel;
   const float* IREE_UK_RESTRICT f_ptr = (const float*)filter_panel;
-  // TODO(phemashekar): adopt the "always pad" rule (ow_count == OW_TILE always)
-  // to delete the tail path entirely.
-  if (params->ow_count == OW_TILE) {
-    iree_uk_conv_nchwc_tile_f32f32f32_16x16x16_x86_64_avx512_base_impl(
-        out_ptr, in_ptr, f_ptr, params, OW_TILE);
-  } else {
-    iree_uk_conv_nchwc_tile_f32f32f32_16x16x16_x86_64_avx512_base_impl(
-        out_ptr, in_ptr, f_ptr, params, params->ow_count);
+  // Instantiate every ow_count with a constant so that the per-column guards
+  // fold away: no ow_count-dependent branch is left in the reduction loop,
+  // also on the right-edge tail.
+#define IREE_UK_CONV_TAIL_CASE(W)                                       \
+  case W:                                                               \
+    iree_uk_conv_nchwc_tile_f32f32f32_16x16x16_x86_64_avx512_base_impl( \
+        out_ptr, in_ptr, f_ptr, params, W);                             \
+    return;
+  switch (params->ow_count) {
+    IREE_UK_CONV_TAIL_CASE(16)
+    IREE_UK_CONV_TAIL_CASE(15)
+    IREE_UK_CONV_TAIL_CASE(14)
+    IREE_UK_CONV_TAIL_CASE(13)
+    IREE_UK_CONV_TAIL_CASE(12)
+    IREE_UK_CONV_TAIL_CASE(11)
+    IREE_UK_CONV_TAIL_CASE(10)
+    IREE_UK_CONV_TAIL_CASE(9)
+    IREE_UK_CONV_TAIL_CASE(8)
+    IREE_UK_CONV_TAIL_CASE(7)
+    IREE_UK_CONV_TAIL_CASE(6)
+    IREE_UK_CONV_TAIL_CASE(5)
+    IREE_UK_CONV_TAIL_CASE(4)
+    IREE_UK_CONV_TAIL_CASE(3)
+    IREE_UK_CONV_TAIL_CASE(2)
+    IREE_UK_CONV_TAIL_CASE(1)
   }
+#undef IREE_UK_CONV_TAIL_CASE
 }
 
 #undef OW_TILE

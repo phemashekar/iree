@@ -129,21 +129,33 @@ void iree_uk_conv_nchwc_tile_s8s8s32_6x16x4_arm_64_dotprod(
       (const iree_uk_int8_t*)input_panel;
   const iree_uk_int8_t* IREE_UK_RESTRICT f_ptr =
       (const iree_uk_int8_t*)filter_panel;
-  // Instantiate the full-tile cases with a constant ow_count so that the
-  // per-column guards fold away.
-  if (params->ow_count == OW_TILE && params->stride_w == 1) {
-    iree_uk_conv_nchwc_tile_s8s8s32_6x16x4_arm_64_dotprod_impl(
-        out_ptr, in_ptr, f_ptr, params, OW_TILE,
-        /*contiguous_full_tile=*/true);
-  } else if (params->ow_count == OW_TILE) {
-    iree_uk_conv_nchwc_tile_s8s8s32_6x16x4_arm_64_dotprod_impl(
-        out_ptr, in_ptr, f_ptr, params, OW_TILE,
-        /*contiguous_full_tile=*/false);
-  } else {
-    iree_uk_conv_nchwc_tile_s8s8s32_6x16x4_arm_64_dotprod_impl(
-        out_ptr, in_ptr, f_ptr, params, params->ow_count,
-        /*contiguous_full_tile=*/false);
+  // Instantiate every ow_count with a constant so that the per-column guards
+  // fold away: no ow_count-dependent branch is left in the reduction loop,
+  // also on the right-edge tail.
+#define IREE_UK_CONV_TAIL_CASE(W)                                           \
+  case W:                                                                   \
+    iree_uk_conv_nchwc_tile_s8s8s32_6x16x4_arm_64_dotprod_impl(             \
+        out_ptr, in_ptr, f_ptr, params, W, /*contiguous_full_tile=*/false); \
+    return;
+  switch (params->ow_count) {
+    case OW_TILE:
+      if (params->stride_w == 1) {
+        iree_uk_conv_nchwc_tile_s8s8s32_6x16x4_arm_64_dotprod_impl(
+            out_ptr, in_ptr, f_ptr, params, OW_TILE,
+            /*contiguous_full_tile=*/true);
+      } else {
+        iree_uk_conv_nchwc_tile_s8s8s32_6x16x4_arm_64_dotprod_impl(
+            out_ptr, in_ptr, f_ptr, params, OW_TILE,
+            /*contiguous_full_tile=*/false);
+      }
+      return;
+      IREE_UK_CONV_TAIL_CASE(5)
+      IREE_UK_CONV_TAIL_CASE(4)
+      IREE_UK_CONV_TAIL_CASE(3)
+      IREE_UK_CONV_TAIL_CASE(2)
+      IREE_UK_CONV_TAIL_CASE(1)
   }
+#undef IREE_UK_CONV_TAIL_CASE
 }
 
 #undef OW_TILE
