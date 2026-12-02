@@ -3252,11 +3252,16 @@ setConvDataTiledGenericRootConfig(mlir::FunctionOpInterface entryPointFn,
   // alongside tile-and-fuse and the generic vectorization passes.
   // TODO: factor out a data-tiled pipeline that can be shared
   // between mmt4d/inner_tiled/conv.
+  //
+  // Peel the OW vector tiles: the full tiles and the right-edge tail then
+  // reach the ukernel with static OW, so the ukernel's per-column tail guards
+  // fold away after inlining, and the fused consumers vectorize.
   if (useUkernel) {
     return setOpConfigAndEntryPointFnTranslation(
         entryPointFn, convOp, loweringConfig,
-        getCPUTranslationInfo(convOp.getContext(),
-                              CPUPipeline::Mmt4dTilingExpert));
+        getCPUTranslationInfo(
+            convOp.getContext(), CPUPipeline::Mmt4dTilingExpert,
+            getPipelineConfWithPeelingAttr(convOp.getContext())));
   }
 
   // Enable loop peeling so the OW tile yields a static-shaped main loop that
