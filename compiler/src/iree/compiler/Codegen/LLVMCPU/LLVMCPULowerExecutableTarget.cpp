@@ -161,6 +161,13 @@ void LLVMCPULowerExecutableTargetPass::runOnOperation() {
   if (isAArch64(targetConfig) && hasAttentionOp(funcOp)) {
     pipelineOpts.enableVectorMasking = true;
   }
+  // Experiment switch for the OW tail study (expts/conv-ow-tail), set per
+  // dispatch by --iree-llvmcpu-experimental-conv-ukernel-masking.
+  if (isOptEnabled(funcOp, "expt_vector_masking_on")) {
+    pipelineOpts.enableVectorMasking = true;
+  } else if (isOptEnabled(funcOp, "expt_vector_masking_off")) {
+    pipelineOpts.enableVectorMasking = false;
+  }
 
   // SME does not require classic (non-streaming) SVE: some targets
   // (e.g., Apple Silicon) implement SME without it.

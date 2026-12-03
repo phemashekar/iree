@@ -129,6 +129,38 @@ static llvm::cl::opt<bool> clDisableVectorPeeling(
                    "heuristics to select the strategy)."),
     llvm::cl::init(false));
 
+// Experiment switches for the OW tail study (expts/conv-ow-tail); not meant
+// for upstream.
+static llvm::cl::opt<bool> clExptConvUkernelPeel(
+    "iree-llvmcpu-experimental-conv-ukernel-peel",
+    llvm::cl::desc("Peel the OW vector tiles of data-tiled conv ukernel "
+                   "dispatches."),
+    llvm::cl::init(true), llvm::cl::Hidden);
+
+enum class ExptConvOWTile { Six, SevenIfDivides, Seven };
+static llvm::cl::opt<ExptConvOWTile> clExptConvI8OWTile(
+    "iree-llvmcpu-experimental-conv-i8-ow-tile",
+    llvm::cl::desc("OW vector tile of unit-stride s8s8s32 data-tiled convs "
+                   "on AArch64:"),
+    llvm::cl::values(
+        clEnumValN(ExptConvOWTile::Six, "6", "Always 6."),
+        clEnumValN(ExptConvOWTile::SevenIfDivides, "7div",
+                   "7 when the static OW is a multiple of 7, 6 otherwise."),
+        clEnumValN(ExptConvOWTile::Seven, "7",
+                   "7 when the static OW is at least 7, 6 otherwise.")),
+    llvm::cl::init(ExptConvOWTile::Six), llvm::cl::Hidden);
+
+enum class ExptConvMasking { Default, On, Off };
+static llvm::cl::opt<ExptConvMasking> clExptConvUkernelMasking(
+    "iree-llvmcpu-experimental-conv-ukernel-masking",
+    llvm::cl::desc("Masked vectorization in data-tiled conv ukernel "
+                   "dispatches:"),
+    llvm::cl::values(clEnumValN(ExptConvMasking::Default, "default",
+                                "Target default."),
+                     clEnumValN(ExptConvMasking::On, "on", "Force on."),
+                     clEnumValN(ExptConvMasking::Off, "off", "Force off.")),
+    llvm::cl::init(ExptConvMasking::Default), llvm::cl::Hidden);
+
 static llvm::cl::opt<bool> clDisableArmSMETiling(
     "iree-llvmcpu-disable-arm-sme-tiling",
     llvm::cl::desc("Disables tiling for SME even if it is supported by the "
@@ -3186,7 +3218,23 @@ static int64_t getDataTiledConvOWVectorSize(linalg::GenericOp convOp,
     if (inputElem.isSignlessInteger(8) && filterElem.isSignlessInteger(8) &&
         outputElem.isSignlessInteger(32)) {
       // The s8s8s32 dotprod kernel computes [OW = 6, k0 = 16] tiles in 24
-      // accumulators.
+      // accumulators. With unit stride_w it also has a [OW = 7, k0 = 16] tile
+      // (28 accumulators), which the ukernel picks whenever it is called with
+      // an output width that is a multiple of 7.
+      int64_t ow = cast<linalg::LinalgOp>(convOp.getOperation())
+                       .getStaticLoopRanges()[3];
+      auto cDims = linalg::inferConvolutionDims(convOp);
+      bool unitStrideW = succeeded(cDims) && cDims->strides.size() == 2 &&
+                         cDims->strides[1] == 1;
+      if (unitStrideW && ShapedType::isStatic(ow)) {
+        if (clExptConvI8OWTile == ExptConvOWTile::SevenIfDivides &&
+            ow % 7 == 0) {
+          return 7;
+        }
+        if (clExptConvI8OWTile == ExptConvOWTile::Seven && ow >= 7) {
+          return 7;
+        }
+      }
       return 6;
     }
   }
@@ -3257,11 +3305,32 @@ setConvDataTiledGenericRootConfig(mlir::FunctionOpInterface entryPointFn,
   // reach the ukernel with static OW, so the ukernel's per-column tail guards
   // fold away after inlining, and the fused consumers vectorize.
   if (useUkernel) {
+    if (clExptConvUkernelPeel &&
+        clExptConvUkernelMasking == ExptConvMasking::Default) {
+      return setOpConfigAndEntryPointFnTranslation(
+          entryPointFn, convOp, loweringConfig,
+          getCPUTranslationInfo(
+              convOp.getContext(), CPUPipeline::Mmt4dTilingExpert,
+              getPipelineConfWithPeelingAttr(convOp.getContext())));
+    }
+    // Experiment variants (expts/conv-ow-tail).
+    MLIRContext *ctx = convOp.getContext();
+    SmallVector<NamedAttribute> conf;
+    if (clExptConvUkernelPeel) {
+      conf.emplace_back(getEnableLoopPeelingAttrName(ctx), UnitAttr::get(ctx));
+    }
+    if (clExptConvUkernelMasking == ExptConvMasking::On) {
+      conf.emplace_back(StringAttr::get(ctx, "expt_vector_masking_on"),
+                        UnitAttr::get(ctx));
+    } else if (clExptConvUkernelMasking == ExptConvMasking::Off) {
+      conf.emplace_back(StringAttr::get(ctx, "expt_vector_masking_off"),
+                        UnitAttr::get(ctx));
+    }
     return setOpConfigAndEntryPointFnTranslation(
         entryPointFn, convOp, loweringConfig,
-        getCPUTranslationInfo(
-            convOp.getContext(), CPUPipeline::Mmt4dTilingExpert,
-            getPipelineConfWithPeelingAttr(convOp.getContext())));
+        getCPUTranslationInfo(ctx, CPUPipeline::Mmt4dTilingExpert,
+                              conf.empty() ? DictionaryAttr()
+                                           : DictionaryAttr::get(ctx, conf)));
   }
 
   // Enable loop peeling so the OW tile yields a static-shaped main loop that
