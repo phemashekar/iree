@@ -163,6 +163,32 @@ IREE_UK_CONV_NCHWC_S8_FW3_FUNC(6)
 IREE_UK_CONV_NCHWC_S8_FW3_FUNC(7)
 #undef IREE_UK_CONV_NCHWC_S8_FW3_FUNC
 
+// The same for stride_w == 2, for output widths 1..5: a row window of
+// 2 * (w - 1) + 3 input columns in up to 3 registers (+ 3 for the next pass)
+// leaves room for 20 accumulators.
+#define IREE_UK_CONV_NCHWC_S8_FW3S2_FUNC(W)                                    \
+  IREE_UK_ATTRIBUTE_ALWAYS_INLINE static inline void                           \
+  iree_uk_conv_nchwc_s8_fw3s2_w##W(                                            \
+      iree_uk_int32_t* out, const iree_uk_int8_t* row,                         \
+      const iree_uk_int8_t* f, long n, long sh, long d, long fh, long acc) {   \
+    __asm__ volatile(IREE_UK_CONV_NCHWC_S8_FW3S2_ASM_W##W                      \
+                     : [row] "+&r"(row), [f] "+&r"(f), [n] "+&r"(n)            \
+                     : [out] "r"(out), [sh] "r"(sh), [d] "r"(d), [fh] "r"(fh), \
+                       [acc] "r"(acc)                                          \
+                     : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8",   \
+                       "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16",  \
+                       "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", \
+                       "v25", "v26", "v27", "v28", "v29", "v30", "v31", "x8",  \
+                       "x9", "x10", "x11", "x12", "x13", "x14", "x15", "cc",   \
+                       "memory");                                              \
+  }
+IREE_UK_CONV_NCHWC_S8_FW3S2_FUNC(1)
+IREE_UK_CONV_NCHWC_S8_FW3S2_FUNC(2)
+IREE_UK_CONV_NCHWC_S8_FW3S2_FUNC(3)
+IREE_UK_CONV_NCHWC_S8_FW3S2_FUNC(4)
+IREE_UK_CONV_NCHWC_S8_FW3S2_FUNC(5)
+#undef IREE_UK_CONV_NCHWC_S8_FW3S2_FUNC
+
 void iree_uk_conv_nchwc_tile_s8s8s32_6x16x4_arm_64_dotprod(
     void* IREE_UK_RESTRICT output_panel,
     const void* IREE_UK_RESTRICT input_panel,
@@ -174,7 +200,7 @@ void iree_uk_conv_nchwc_tile_s8s8s32_6x16x4_arm_64_dotprod(
       (const iree_uk_int8_t*)input_panel;
   const iree_uk_int8_t* IREE_UK_RESTRICT f_ptr =
       (const iree_uk_int8_t*)filter_panel;
-  if (params->stride_w == 1 && params->FW == 3 &&
+  if ((params->stride_w == 1 || params->stride_w == 2) && params->FW == 3 &&
       params->filter_stride_fh == 3 * K0 * C0 &&
       params->filter_stride_ic_outer == params->FH * 3 * K0 * C0 &&
       params->IC_outer > 0 && params->FH > 0) {
@@ -183,19 +209,36 @@ void iree_uk_conv_nchwc_tile_s8s8s32_6x16x4_arm_64_dotprod(
     const long sh = (long)params->input_stride_h;
     const long d = (long)params->input_stride_ic_outer - (fh - 1) * sh;
     const long acc = (params->flags & IREE_UK_FLAG_CONV_NCHWC_ACCUMULATE) != 0;
+    if (params->stride_w == 2) {
+#define IREE_UK_CONV_FW3S2_CASE(W)                                         \
+  case W:                                                                  \
+    iree_uk_conv_nchwc_s8_fw3s2_w##W(out_ptr, in_ptr, f_ptr, n, sh, d, fh, \
+                                     acc);                                 \
+    return;
+      // A 6-wide stride-2 tile falls through to the C kernel below.
+      switch (params->ow_count) {
+        IREE_UK_CONV_FW3S2_CASE(5)
+        IREE_UK_CONV_FW3S2_CASE(4)
+        IREE_UK_CONV_FW3S2_CASE(3)
+        IREE_UK_CONV_FW3S2_CASE(2)
+        IREE_UK_CONV_FW3S2_CASE(1)
+      }
+#undef IREE_UK_CONV_FW3S2_CASE
+    } else {
 #define IREE_UK_CONV_FW3_CASE(W)                                               \
   case W:                                                                      \
     iree_uk_conv_nchwc_s8_fw3_w##W(out_ptr, in_ptr, f_ptr, n, sh, d, fh, acc); \
     return;
-    switch (params->ow_count) {
-      IREE_UK_CONV_FW3_CASE(6)
-      IREE_UK_CONV_FW3_CASE(5)
-      IREE_UK_CONV_FW3_CASE(4)
-      IREE_UK_CONV_FW3_CASE(3)
-      IREE_UK_CONV_FW3_CASE(2)
-      IREE_UK_CONV_FW3_CASE(1)
-    }
+      switch (params->ow_count) {
+        IREE_UK_CONV_FW3_CASE(6)
+        IREE_UK_CONV_FW3_CASE(5)
+        IREE_UK_CONV_FW3_CASE(4)
+        IREE_UK_CONV_FW3_CASE(3)
+        IREE_UK_CONV_FW3_CASE(2)
+        IREE_UK_CONV_FW3_CASE(1)
+      }
 #undef IREE_UK_CONV_FW3_CASE
+    }
   }
   // Instantiate every ow_count with a constant so that the per-column guards
   // fold away: no ow_count-dependent branch is left in the reduction loop,

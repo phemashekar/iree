@@ -1083,3 +1083,689 @@
   "stp q24, q25, [%[out], #384]\n\t"     \
   "stp q26, q27, [%[out], #416]\n\t"     \
   ""
+
+// Stride 2: bodies for output widths 1..5 (the window of 6 columns does
+// not fit the register budget next to the pipelined loads).
+
+#define IREE_UK_CONV_NCHWC_S8_FW3S2_ASM_W1 \
+  "cbnz %[acc], 2f\n\t"                    \
+  "movi v0.16b, #0\n\t"                    \
+  "movi v1.16b, #0\n\t"                    \
+  "movi v2.16b, #0\n\t"                    \
+  "movi v3.16b, #0\n\t"                    \
+  "b 3f\n\t"                               \
+  "2:\n\t"                                 \
+  "ldp q0, q1, [%[out], #0]\n\t"           \
+  "ldp q2, q3, [%[out], #32]\n\t"          \
+  "3:\n\t"                                 \
+  "mov w10, %w[fh]\n\t"                    \
+  "ldr q16, [%[f], #0]\n\t"                \
+  "ldr q17, [%[f], #16]\n\t"               \
+  "ldr q18, [%[f], #32]\n\t"               \
+  "ldr q19, [%[f], #48]\n\t"               \
+  "ldr d20, [%[f], #64]\n\t"               \
+  "ldr x12, [%[f], #72]\n\t"               \
+  "ldr d24, [%[row], #0]\n\t"              \
+  "ldr w13, [%[row], #8]\n\t"              \
+  "ins v24.s[2], w13\n\t"                  \
+  "mov v27.16b, v24.16b\n\t"               \
+  "1:\n\t"                                 \
+  "mov v24.16b, v27.16b\n\t"               \
+  "ldr x15, [%[f], #88]\n\t"               \
+  "sdot v0.4s, v16.16b, v24.4b[0]\n\t"     \
+  "add x9, %[f], #192\n\t"                 \
+  "ldr d21, [%[f], #80]\n\t"               \
+  "ins v20.d[1], x12\n\t"                  \
+  "ldr x12, [%[f], #104]\n\t"              \
+  "sdot v1.4s, v17.16b, v24.4b[0]\n\t"     \
+  "subs w10, w10, #1\n\t"                  \
+  "ldr d16, [%[f], #96]\n\t"               \
+  "ins v21.d[1], x15\n\t"                  \
+  "ldr x15, [%[f], #120]\n\t"              \
+  "sdot v2.4s, v18.16b, v24.4b[0]\n\t"     \
+  "csel x11, %[d], %[sh], eq\n\t"          \
+  "ldr d17, [%[f], #112]\n\t"              \
+  "ins v16.d[1], x12\n\t"                  \
+  "ldr x12, [%[f], #136]\n\t"              \
+  "sdot v3.4s, v19.16b, v24.4b[0]\n\t"     \
+  "csel w10, %w[fh], w10, eq\n\t"          \
+  "add x8, %[row], x11\n\t"                \
+  "cmp %[n], #1\n\t"                       \
+  "csel x8, %[row], x8, eq\n\t"            \
+  "csel x9, %[f], x9, eq\n\t"              \
+  "ldr d18, [%[f], #128]\n\t"              \
+  "ins v17.d[1], x15\n\t"                  \
+  "ldr x15, [%[f], #152]\n\t"              \
+  "sdot v0.4s, v20.16b, v24.4b[1]\n\t"     \
+  "ldr d27, [x8, #0]\n\t"                  \
+  "ldr d19, [%[f], #144]\n\t"              \
+  "ins v18.d[1], x12\n\t"                  \
+  "ldr x12, [%[f], #168]\n\t"              \
+  "sdot v1.4s, v21.16b, v24.4b[1]\n\t"     \
+  "ldr w13, [x8, #8]\n\t"                  \
+  "ldr d20, [%[f], #160]\n\t"              \
+  "ins v19.d[1], x15\n\t"                  \
+  "ldr x15, [%[f], #184]\n\t"              \
+  "sdot v2.4s, v16.16b, v24.4b[1]\n\t"     \
+  "ins v27.s[2], w13\n\t"                  \
+  "ldr d21, [%[f], #176]\n\t"              \
+  "ins v20.d[1], x12\n\t"                  \
+  "ldr x12, [x9, #8]\n\t"                  \
+  "sdot v3.4s, v17.16b, v24.4b[1]\n\t"     \
+  "ldr d16, [x9, #0]\n\t"                  \
+  "ins v21.d[1], x15\n\t"                  \
+  "ldr x15, [x9, #24]\n\t"                 \
+  "sdot v0.4s, v18.16b, v24.4b[2]\n\t"     \
+  "ldr d17, [x9, #16]\n\t"                 \
+  "ins v16.d[1], x12\n\t"                  \
+  "ldr x12, [x9, #40]\n\t"                 \
+  "sdot v1.4s, v19.16b, v24.4b[2]\n\t"     \
+  "mov %[row], x8\n\t"                     \
+  "ldr d18, [x9, #32]\n\t"                 \
+  "ins v17.d[1], x15\n\t"                  \
+  "ldr x15, [x9, #56]\n\t"                 \
+  "sdot v2.4s, v20.16b, v24.4b[2]\n\t"     \
+  "mov %[f], x9\n\t"                       \
+  "ldr d19, [x9, #48]\n\t"                 \
+  "ins v18.d[1], x12\n\t"                  \
+  "ldr x12, [x9, #72]\n\t"                 \
+  "sdot v3.4s, v21.16b, v24.4b[2]\n\t"     \
+  "subs %[n], %[n], #1\n\t"                \
+  "ldr d20, [x9, #64]\n\t"                 \
+  "ins v19.d[1], x15\n\t"                  \
+  "b.ne 1b\n\t"                            \
+  "stp q0, q1, [%[out], #0]\n\t"           \
+  "stp q2, q3, [%[out], #32]\n\t"          \
+  ""
+
+#define IREE_UK_CONV_NCHWC_S8_FW3S2_ASM_W2 \
+  "cbnz %[acc], 2f\n\t"                    \
+  "movi v0.16b, #0\n\t"                    \
+  "movi v1.16b, #0\n\t"                    \
+  "movi v2.16b, #0\n\t"                    \
+  "movi v3.16b, #0\n\t"                    \
+  "movi v4.16b, #0\n\t"                    \
+  "movi v5.16b, #0\n\t"                    \
+  "movi v6.16b, #0\n\t"                    \
+  "movi v7.16b, #0\n\t"                    \
+  "b 3f\n\t"                               \
+  "2:\n\t"                                 \
+  "ldp q0, q1, [%[out], #0]\n\t"           \
+  "ldp q2, q3, [%[out], #32]\n\t"          \
+  "ldp q4, q5, [%[out], #64]\n\t"          \
+  "ldp q6, q7, [%[out], #96]\n\t"          \
+  "3:\n\t"                                 \
+  "mov w10, %w[fh]\n\t"                    \
+  "ldr q16, [%[f], #0]\n\t"                \
+  "ldr q17, [%[f], #16]\n\t"               \
+  "ldr q18, [%[f], #32]\n\t"               \
+  "ldr q19, [%[f], #48]\n\t"               \
+  "ldr d20, [%[f], #64]\n\t"               \
+  "ldr x12, [%[f], #72]\n\t"               \
+  "ldr d24, [%[row], #0]\n\t"              \
+  "ldr x13, [%[row], #8]\n\t"              \
+  "ins v24.d[1], x13\n\t"                  \
+  "ldr s25, [%[row], #16]\n\t"             \
+  "mov v22.16b, v25.16b\n\t"               \
+  "1:\n\t"                                 \
+  "sdot v0.4s, v16.16b, v24.4b[0]\n\t"     \
+  "add x9, %[f], #192\n\t"                 \
+  "ldr d21, [%[f], #80]\n\t"               \
+  "sdot v4.4s, v16.16b, v24.4b[2]\n\t"     \
+  "mov v25.16b, v22.16b\n\t"               \
+  "ldr x15, [%[f], #88]\n\t"               \
+  "ins v20.d[1], x12\n\t"                  \
+  "sdot v1.4s, v17.16b, v24.4b[0]\n\t"     \
+  "subs w10, w10, #1\n\t"                  \
+  "ldr d16, [%[f], #96]\n\t"               \
+  "sdot v5.4s, v17.16b, v24.4b[2]\n\t"     \
+  "csel x11, %[d], %[sh], eq\n\t"          \
+  "ldr x12, [%[f], #104]\n\t"              \
+  "ins v21.d[1], x15\n\t"                  \
+  "sdot v2.4s, v18.16b, v24.4b[0]\n\t"     \
+  "csel w10, %w[fh], w10, eq\n\t"          \
+  "ldr d17, [%[f], #112]\n\t"              \
+  "sdot v6.4s, v18.16b, v24.4b[2]\n\t"     \
+  "add x8, %[row], x11\n\t"                \
+  "ldr x15, [%[f], #120]\n\t"              \
+  "ins v16.d[1], x12\n\t"                  \
+  "sdot v3.4s, v19.16b, v24.4b[0]\n\t"     \
+  "cmp %[n], #1\n\t"                       \
+  "ldr d18, [%[f], #128]\n\t"              \
+  "sdot v7.4s, v19.16b, v24.4b[2]\n\t"     \
+  "csel x8, %[row], x8, eq\n\t"            \
+  "csel x9, %[f], x9, eq\n\t"              \
+  "ldr x12, [%[f], #136]\n\t"              \
+  "ins v17.d[1], x15\n\t"                  \
+  "sdot v0.4s, v20.16b, v24.4b[1]\n\t"     \
+  "ldr d27, [x8, #0]\n\t"                  \
+  "ldr d19, [%[f], #144]\n\t"              \
+  "sdot v4.4s, v20.16b, v24.4b[3]\n\t"     \
+  "ldr x13, [x8, #8]\n\t"                  \
+  "ldr x15, [%[f], #152]\n\t"              \
+  "ins v18.d[1], x12\n\t"                  \
+  "sdot v1.4s, v21.16b, v24.4b[1]\n\t"     \
+  "ldr s22, [x8, #16]\n\t"                 \
+  "ldr d20, [%[f], #160]\n\t"              \
+  "sdot v5.4s, v21.16b, v24.4b[3]\n\t"     \
+  "ldr x12, [%[f], #168]\n\t"              \
+  "ins v19.d[1], x15\n\t"                  \
+  "sdot v2.4s, v16.16b, v24.4b[1]\n\t"     \
+  "ins v27.d[1], x13\n\t"                  \
+  "ldr d21, [%[f], #176]\n\t"              \
+  "sdot v6.4s, v16.16b, v24.4b[3]\n\t"     \
+  "ldr x15, [%[f], #184]\n\t"              \
+  "ins v20.d[1], x12\n\t"                  \
+  "sdot v3.4s, v17.16b, v24.4b[1]\n\t"     \
+  "ldr d16, [x9, #0]\n\t"                  \
+  "sdot v7.4s, v17.16b, v24.4b[3]\n\t"     \
+  "ldr x12, [x9, #8]\n\t"                  \
+  "ins v21.d[1], x15\n\t"                  \
+  "sdot v0.4s, v18.16b, v24.4b[2]\n\t"     \
+  "ldr d17, [x9, #16]\n\t"                 \
+  "sdot v4.4s, v18.16b, v25.4b[0]\n\t"     \
+  "ldr x15, [x9, #24]\n\t"                 \
+  "ins v16.d[1], x12\n\t"                  \
+  "sdot v1.4s, v19.16b, v24.4b[2]\n\t"     \
+  "mov %[row], x8\n\t"                     \
+  "ldr d18, [x9, #32]\n\t"                 \
+  "sdot v5.4s, v19.16b, v25.4b[0]\n\t"     \
+  "mov %[f], x9\n\t"                       \
+  "ldr x12, [x9, #40]\n\t"                 \
+  "ins v17.d[1], x15\n\t"                  \
+  "sdot v2.4s, v20.16b, v24.4b[2]\n\t"     \
+  "subs %[n], %[n], #1\n\t"                \
+  "ldr d19, [x9, #48]\n\t"                 \
+  "sdot v6.4s, v20.16b, v25.4b[0]\n\t"     \
+  "ldr x15, [x9, #56]\n\t"                 \
+  "ins v18.d[1], x12\n\t"                  \
+  "sdot v3.4s, v21.16b, v24.4b[2]\n\t"     \
+  "ldr d20, [x9, #64]\n\t"                 \
+  "sdot v7.4s, v21.16b, v25.4b[0]\n\t"     \
+  "mov v24.16b, v27.16b\n\t"               \
+  "ldr x12, [x9, #72]\n\t"                 \
+  "ins v19.d[1], x15\n\t"                  \
+  "b.ne 1b\n\t"                            \
+  "stp q0, q1, [%[out], #0]\n\t"           \
+  "stp q2, q3, [%[out], #32]\n\t"          \
+  "stp q4, q5, [%[out], #64]\n\t"          \
+  "stp q6, q7, [%[out], #96]\n\t"          \
+  ""
+
+#define IREE_UK_CONV_NCHWC_S8_FW3S2_ASM_W3 \
+  "cbnz %[acc], 2f\n\t"                    \
+  "movi v0.16b, #0\n\t"                    \
+  "movi v1.16b, #0\n\t"                    \
+  "movi v2.16b, #0\n\t"                    \
+  "movi v3.16b, #0\n\t"                    \
+  "movi v4.16b, #0\n\t"                    \
+  "movi v5.16b, #0\n\t"                    \
+  "movi v6.16b, #0\n\t"                    \
+  "movi v7.16b, #0\n\t"                    \
+  "movi v8.16b, #0\n\t"                    \
+  "movi v9.16b, #0\n\t"                    \
+  "movi v10.16b, #0\n\t"                   \
+  "movi v11.16b, #0\n\t"                   \
+  "b 3f\n\t"                               \
+  "2:\n\t"                                 \
+  "ldp q0, q1, [%[out], #0]\n\t"           \
+  "ldp q2, q3, [%[out], #32]\n\t"          \
+  "ldp q4, q5, [%[out], #64]\n\t"          \
+  "ldp q6, q7, [%[out], #96]\n\t"          \
+  "ldp q8, q9, [%[out], #128]\n\t"         \
+  "ldp q10, q11, [%[out], #160]\n\t"       \
+  "3:\n\t"                                 \
+  "mov w10, %w[fh]\n\t"                    \
+  "ldr q16, [%[f], #0]\n\t"                \
+  "ldr q17, [%[f], #16]\n\t"               \
+  "ldr q18, [%[f], #32]\n\t"               \
+  "ldr q19, [%[f], #48]\n\t"               \
+  "ldr d20, [%[f], #64]\n\t"               \
+  "ldr x12, [%[f], #72]\n\t"               \
+  "ldr d24, [%[row], #0]\n\t"              \
+  "ldr x13, [%[row], #8]\n\t"              \
+  "ins v24.d[1], x13\n\t"                  \
+  "ldr d25, [%[row], #16]\n\t"             \
+  "ldr w14, [%[row], #24]\n\t"             \
+  "ins v25.s[2], w14\n\t"                  \
+  "mov v22.16b, v25.16b\n\t"               \
+  "1:\n\t"                                 \
+  "mov v25.16b, v22.16b\n\t"               \
+  "sdot v0.4s, v16.16b, v24.4b[0]\n\t"     \
+  "add x9, %[f], #192\n\t"                 \
+  "ldr d21, [%[f], #80]\n\t"               \
+  "sdot v4.4s, v16.16b, v24.4b[2]\n\t"     \
+  "subs w10, w10, #1\n\t"                  \
+  "ldr x15, [%[f], #88]\n\t"               \
+  "sdot v8.4s, v16.16b, v25.4b[0]\n\t"     \
+  "csel x11, %[d], %[sh], eq\n\t"          \
+  "ins v20.d[1], x12\n\t"                  \
+  "sdot v1.4s, v17.16b, v24.4b[0]\n\t"     \
+  "csel w10, %w[fh], w10, eq\n\t"          \
+  "ldr d16, [%[f], #96]\n\t"               \
+  "sdot v5.4s, v17.16b, v24.4b[2]\n\t"     \
+  "add x8, %[row], x11\n\t"                \
+  "ldr x12, [%[f], #104]\n\t"              \
+  "sdot v9.4s, v17.16b, v25.4b[0]\n\t"     \
+  "cmp %[n], #1\n\t"                       \
+  "ins v21.d[1], x15\n\t"                  \
+  "sdot v2.4s, v18.16b, v24.4b[0]\n\t"     \
+  "csel x8, %[row], x8, eq\n\t"            \
+  "ldr d17, [%[f], #112]\n\t"              \
+  "sdot v6.4s, v18.16b, v24.4b[2]\n\t"     \
+  "csel x9, %[f], x9, eq\n\t"              \
+  "ldr x15, [%[f], #120]\n\t"              \
+  "sdot v10.4s, v18.16b, v25.4b[0]\n\t"    \
+  "ins v16.d[1], x12\n\t"                  \
+  "sdot v3.4s, v19.16b, v24.4b[0]\n\t"     \
+  "ldr d18, [%[f], #128]\n\t"              \
+  "sdot v7.4s, v19.16b, v24.4b[2]\n\t"     \
+  "ldr x12, [%[f], #136]\n\t"              \
+  "sdot v11.4s, v19.16b, v25.4b[0]\n\t"    \
+  "ins v17.d[1], x15\n\t"                  \
+  "sdot v0.4s, v20.16b, v24.4b[1]\n\t"     \
+  "ldr d27, [x8, #0]\n\t"                  \
+  "ldr d19, [%[f], #144]\n\t"              \
+  "sdot v4.4s, v20.16b, v24.4b[3]\n\t"     \
+  "ldr x13, [x8, #8]\n\t"                  \
+  "ldr x15, [%[f], #152]\n\t"              \
+  "sdot v8.4s, v20.16b, v25.4b[1]\n\t"     \
+  "ldr d22, [x8, #16]\n\t"                 \
+  "ins v18.d[1], x12\n\t"                  \
+  "sdot v1.4s, v21.16b, v24.4b[1]\n\t"     \
+  "ldr w14, [x8, #24]\n\t"                 \
+  "ldr d20, [%[f], #160]\n\t"              \
+  "sdot v5.4s, v21.16b, v24.4b[3]\n\t"     \
+  "ldr x12, [%[f], #168]\n\t"              \
+  "sdot v9.4s, v21.16b, v25.4b[1]\n\t"     \
+  "ins v19.d[1], x15\n\t"                  \
+  "sdot v2.4s, v16.16b, v24.4b[1]\n\t"     \
+  "ins v27.d[1], x13\n\t"                  \
+  "ldr d21, [%[f], #176]\n\t"              \
+  "sdot v6.4s, v16.16b, v24.4b[3]\n\t"     \
+  "ins v22.s[2], w14\n\t"                  \
+  "ldr x15, [%[f], #184]\n\t"              \
+  "sdot v10.4s, v16.16b, v25.4b[1]\n\t"    \
+  "ins v20.d[1], x12\n\t"                  \
+  "sdot v3.4s, v17.16b, v24.4b[1]\n\t"     \
+  "ldr d16, [x9, #0]\n\t"                  \
+  "sdot v7.4s, v17.16b, v24.4b[3]\n\t"     \
+  "ldr x12, [x9, #8]\n\t"                  \
+  "sdot v11.4s, v17.16b, v25.4b[1]\n\t"    \
+  "ins v21.d[1], x15\n\t"                  \
+  "sdot v0.4s, v18.16b, v24.4b[2]\n\t"     \
+  "ldr d17, [x9, #16]\n\t"                 \
+  "sdot v4.4s, v18.16b, v25.4b[0]\n\t"     \
+  "ldr x15, [x9, #24]\n\t"                 \
+  "sdot v8.4s, v18.16b, v25.4b[2]\n\t"     \
+  "ins v16.d[1], x12\n\t"                  \
+  "sdot v1.4s, v19.16b, v24.4b[2]\n\t"     \
+  "mov %[row], x8\n\t"                     \
+  "ldr d18, [x9, #32]\n\t"                 \
+  "sdot v5.4s, v19.16b, v25.4b[0]\n\t"     \
+  "mov %[f], x9\n\t"                       \
+  "ldr x12, [x9, #40]\n\t"                 \
+  "sdot v9.4s, v19.16b, v25.4b[2]\n\t"     \
+  "subs %[n], %[n], #1\n\t"                \
+  "ins v17.d[1], x15\n\t"                  \
+  "sdot v2.4s, v20.16b, v24.4b[2]\n\t"     \
+  "ldr d19, [x9, #48]\n\t"                 \
+  "sdot v6.4s, v20.16b, v25.4b[0]\n\t"     \
+  "ldr x15, [x9, #56]\n\t"                 \
+  "sdot v10.4s, v20.16b, v25.4b[2]\n\t"    \
+  "ins v18.d[1], x12\n\t"                  \
+  "sdot v3.4s, v21.16b, v24.4b[2]\n\t"     \
+  "ldr d20, [x9, #64]\n\t"                 \
+  "sdot v7.4s, v21.16b, v25.4b[0]\n\t"     \
+  "ldr x12, [x9, #72]\n\t"                 \
+  "sdot v11.4s, v21.16b, v25.4b[2]\n\t"    \
+  "mov v24.16b, v27.16b\n\t"               \
+  "ins v19.d[1], x15\n\t"                  \
+  "b.ne 1b\n\t"                            \
+  "stp q0, q1, [%[out], #0]\n\t"           \
+  "stp q2, q3, [%[out], #32]\n\t"          \
+  "stp q4, q5, [%[out], #64]\n\t"          \
+  "stp q6, q7, [%[out], #96]\n\t"          \
+  "stp q8, q9, [%[out], #128]\n\t"         \
+  "stp q10, q11, [%[out], #160]\n\t"       \
+  ""
+
+#define IREE_UK_CONV_NCHWC_S8_FW3S2_ASM_W4 \
+  "cbnz %[acc], 2f\n\t"                    \
+  "movi v0.16b, #0\n\t"                    \
+  "movi v1.16b, #0\n\t"                    \
+  "movi v2.16b, #0\n\t"                    \
+  "movi v3.16b, #0\n\t"                    \
+  "movi v4.16b, #0\n\t"                    \
+  "movi v5.16b, #0\n\t"                    \
+  "movi v6.16b, #0\n\t"                    \
+  "movi v7.16b, #0\n\t"                    \
+  "movi v8.16b, #0\n\t"                    \
+  "movi v9.16b, #0\n\t"                    \
+  "movi v10.16b, #0\n\t"                   \
+  "movi v11.16b, #0\n\t"                   \
+  "movi v12.16b, #0\n\t"                   \
+  "movi v13.16b, #0\n\t"                   \
+  "movi v14.16b, #0\n\t"                   \
+  "movi v15.16b, #0\n\t"                   \
+  "b 3f\n\t"                               \
+  "2:\n\t"                                 \
+  "ldp q0, q1, [%[out], #0]\n\t"           \
+  "ldp q2, q3, [%[out], #32]\n\t"          \
+  "ldp q4, q5, [%[out], #64]\n\t"          \
+  "ldp q6, q7, [%[out], #96]\n\t"          \
+  "ldp q8, q9, [%[out], #128]\n\t"         \
+  "ldp q10, q11, [%[out], #160]\n\t"       \
+  "ldp q12, q13, [%[out], #192]\n\t"       \
+  "ldp q14, q15, [%[out], #224]\n\t"       \
+  "3:\n\t"                                 \
+  "mov w10, %w[fh]\n\t"                    \
+  "ldr q28, [%[f], #0]\n\t"                \
+  "ldr q29, [%[f], #16]\n\t"               \
+  "ldr q30, [%[f], #32]\n\t"               \
+  "ldr d24, [%[row], #0]\n\t"              \
+  "ldr x13, [%[row], #8]\n\t"              \
+  "ins v24.d[1], x13\n\t"                  \
+  "ldr d25, [%[row], #16]\n\t"             \
+  "ldr x14, [%[row], #24]\n\t"             \
+  "ins v25.d[1], x14\n\t"                  \
+  "ldr s26, [%[row], #32]\n\t"             \
+  "mov v23.16b, v26.16b\n\t"               \
+  "1:\n\t"                                 \
+  "sdot v0.4s, v28.16b, v24.4b[0]\n\t"     \
+  "ldr d31, [%[f], #48]\n\t"               \
+  "sdot v4.4s, v28.16b, v24.4b[2]\n\t"     \
+  "mov v26.16b, v23.16b\n\t"               \
+  "sdot v8.4s, v28.16b, v25.4b[0]\n\t"     \
+  "ldr x12, [%[f], #56]\n\t"               \
+  "sdot v12.4s, v28.16b, v25.4b[2]\n\t"    \
+  "ins v31.d[1], x12\n\t"                  \
+  "sdot v1.4s, v29.16b, v24.4b[0]\n\t"     \
+  "ldr d28, [%[f], #64]\n\t"               \
+  "sdot v5.4s, v29.16b, v24.4b[2]\n\t"     \
+  "add x9, %[f], #192\n\t"                 \
+  "sdot v9.4s, v29.16b, v25.4b[0]\n\t"     \
+  "ldr x12, [%[f], #72]\n\t"               \
+  "sdot v13.4s, v29.16b, v25.4b[2]\n\t"    \
+  "ins v28.d[1], x12\n\t"                  \
+  "sdot v2.4s, v30.16b, v24.4b[0]\n\t"     \
+  "ldr d29, [%[f], #80]\n\t"               \
+  "sdot v6.4s, v30.16b, v24.4b[2]\n\t"     \
+  "subs w10, w10, #1\n\t"                  \
+  "sdot v10.4s, v30.16b, v25.4b[0]\n\t"    \
+  "ldr x12, [%[f], #88]\n\t"               \
+  "sdot v14.4s, v30.16b, v25.4b[2]\n\t"    \
+  "ins v29.d[1], x12\n\t"                  \
+  "sdot v3.4s, v31.16b, v24.4b[0]\n\t"     \
+  "ldr d30, [%[f], #96]\n\t"               \
+  "sdot v7.4s, v31.16b, v24.4b[2]\n\t"     \
+  "csel x11, %[d], %[sh], eq\n\t"          \
+  "sdot v11.4s, v31.16b, v25.4b[0]\n\t"    \
+  "ldr x12, [%[f], #104]\n\t"              \
+  "sdot v15.4s, v31.16b, v25.4b[2]\n\t"    \
+  "ins v30.d[1], x12\n\t"                  \
+  "csel w10, %w[fh], w10, eq\n\t"          \
+  "add x8, %[row], x11\n\t"                \
+  "cmp %[n], #1\n\t"                       \
+  "csel x8, %[row], x8, eq\n\t"            \
+  "csel x9, %[f], x9, eq\n\t"              \
+  "sdot v0.4s, v28.16b, v24.4b[1]\n\t"     \
+  "ldr d31, [%[f], #112]\n\t"              \
+  "sdot v4.4s, v28.16b, v24.4b[3]\n\t"     \
+  "ldr d27, [x8, #0]\n\t"                  \
+  "sdot v8.4s, v28.16b, v25.4b[1]\n\t"     \
+  "ldr x12, [%[f], #120]\n\t"              \
+  "sdot v12.4s, v28.16b, v25.4b[3]\n\t"    \
+  "ins v31.d[1], x12\n\t"                  \
+  "sdot v1.4s, v29.16b, v24.4b[1]\n\t"     \
+  "ldr d28, [%[f], #128]\n\t"              \
+  "sdot v5.4s, v29.16b, v24.4b[3]\n\t"     \
+  "ldr x13, [x8, #8]\n\t"                  \
+  "sdot v9.4s, v29.16b, v25.4b[1]\n\t"     \
+  "ldr x12, [%[f], #136]\n\t"              \
+  "sdot v13.4s, v29.16b, v25.4b[3]\n\t"    \
+  "ins v28.d[1], x12\n\t"                  \
+  "ldr d22, [x8, #16]\n\t"                 \
+  "ldr x14, [x8, #24]\n\t"                 \
+  "ldr s23, [x8, #32]\n\t"                 \
+  "sdot v2.4s, v30.16b, v24.4b[1]\n\t"     \
+  "ldr d29, [%[f], #144]\n\t"              \
+  "sdot v6.4s, v30.16b, v24.4b[3]\n\t"     \
+  "ins v27.d[1], x13\n\t"                  \
+  "sdot v10.4s, v30.16b, v25.4b[1]\n\t"    \
+  "ldr x12, [%[f], #152]\n\t"              \
+  "sdot v14.4s, v30.16b, v25.4b[3]\n\t"    \
+  "ins v29.d[1], x12\n\t"                  \
+  "sdot v3.4s, v31.16b, v24.4b[1]\n\t"     \
+  "ldr d30, [%[f], #160]\n\t"              \
+  "sdot v7.4s, v31.16b, v24.4b[3]\n\t"     \
+  "ins v22.d[1], x14\n\t"                  \
+  "sdot v11.4s, v31.16b, v25.4b[1]\n\t"    \
+  "ldr x12, [%[f], #168]\n\t"              \
+  "sdot v15.4s, v31.16b, v25.4b[3]\n\t"    \
+  "ins v30.d[1], x12\n\t"                  \
+  "sdot v0.4s, v28.16b, v24.4b[2]\n\t"     \
+  "ldr d31, [%[f], #176]\n\t"              \
+  "sdot v4.4s, v28.16b, v25.4b[0]\n\t"     \
+  "sdot v8.4s, v28.16b, v25.4b[2]\n\t"     \
+  "ldr x12, [%[f], #184]\n\t"              \
+  "sdot v12.4s, v28.16b, v26.4b[0]\n\t"    \
+  "ins v31.d[1], x12\n\t"                  \
+  "sdot v1.4s, v29.16b, v24.4b[2]\n\t"     \
+  "ldr d28, [x9, #0]\n\t"                  \
+  "sdot v5.4s, v29.16b, v25.4b[0]\n\t"     \
+  "mov %[row], x8\n\t"                     \
+  "sdot v9.4s, v29.16b, v25.4b[2]\n\t"     \
+  "ldr x12, [x9, #8]\n\t"                  \
+  "sdot v13.4s, v29.16b, v26.4b[0]\n\t"    \
+  "ins v28.d[1], x12\n\t"                  \
+  "sdot v2.4s, v30.16b, v24.4b[2]\n\t"     \
+  "ldr d29, [x9, #16]\n\t"                 \
+  "sdot v6.4s, v30.16b, v25.4b[0]\n\t"     \
+  "mov %[f], x9\n\t"                       \
+  "sdot v10.4s, v30.16b, v25.4b[2]\n\t"    \
+  "ldr x12, [x9, #24]\n\t"                 \
+  "sdot v14.4s, v30.16b, v26.4b[0]\n\t"    \
+  "ins v29.d[1], x12\n\t"                  \
+  "sdot v3.4s, v31.16b, v24.4b[2]\n\t"     \
+  "ldr d30, [x9, #32]\n\t"                 \
+  "sdot v7.4s, v31.16b, v25.4b[0]\n\t"     \
+  "subs %[n], %[n], #1\n\t"                \
+  "sdot v11.4s, v31.16b, v25.4b[2]\n\t"    \
+  "ldr x12, [x9, #40]\n\t"                 \
+  "mov v24.16b, v27.16b\n\t"               \
+  "sdot v15.4s, v31.16b, v26.4b[0]\n\t"    \
+  "ins v30.d[1], x12\n\t"                  \
+  "mov v25.16b, v22.16b\n\t"               \
+  "b.ne 1b\n\t"                            \
+  "stp q0, q1, [%[out], #0]\n\t"           \
+  "stp q2, q3, [%[out], #32]\n\t"          \
+  "stp q4, q5, [%[out], #64]\n\t"          \
+  "stp q6, q7, [%[out], #96]\n\t"          \
+  "stp q8, q9, [%[out], #128]\n\t"         \
+  "stp q10, q11, [%[out], #160]\n\t"       \
+  "stp q12, q13, [%[out], #192]\n\t"       \
+  "stp q14, q15, [%[out], #224]\n\t"       \
+  ""
+
+#define IREE_UK_CONV_NCHWC_S8_FW3S2_ASM_W5 \
+  "cbnz %[acc], 2f\n\t"                    \
+  "movi v0.16b, #0\n\t"                    \
+  "movi v1.16b, #0\n\t"                    \
+  "movi v2.16b, #0\n\t"                    \
+  "movi v3.16b, #0\n\t"                    \
+  "movi v4.16b, #0\n\t"                    \
+  "movi v5.16b, #0\n\t"                    \
+  "movi v6.16b, #0\n\t"                    \
+  "movi v7.16b, #0\n\t"                    \
+  "movi v8.16b, #0\n\t"                    \
+  "movi v9.16b, #0\n\t"                    \
+  "movi v10.16b, #0\n\t"                   \
+  "movi v11.16b, #0\n\t"                   \
+  "movi v12.16b, #0\n\t"                   \
+  "movi v13.16b, #0\n\t"                   \
+  "movi v14.16b, #0\n\t"                   \
+  "movi v15.16b, #0\n\t"                   \
+  "movi v16.16b, #0\n\t"                   \
+  "movi v17.16b, #0\n\t"                   \
+  "movi v18.16b, #0\n\t"                   \
+  "movi v19.16b, #0\n\t"                   \
+  "b 3f\n\t"                               \
+  "2:\n\t"                                 \
+  "ldp q0, q1, [%[out], #0]\n\t"           \
+  "ldp q2, q3, [%[out], #32]\n\t"          \
+  "ldp q4, q5, [%[out], #64]\n\t"          \
+  "ldp q6, q7, [%[out], #96]\n\t"          \
+  "ldp q8, q9, [%[out], #128]\n\t"         \
+  "ldp q10, q11, [%[out], #160]\n\t"       \
+  "ldp q12, q13, [%[out], #192]\n\t"       \
+  "ldp q14, q15, [%[out], #224]\n\t"       \
+  "ldp q16, q17, [%[out], #256]\n\t"       \
+  "ldp q18, q19, [%[out], #288]\n\t"       \
+  "3:\n\t"                                 \
+  "mov w10, %w[fh]\n\t"                    \
+  "ldr q28, [%[f], #0]\n\t"                \
+  "ldr q29, [%[f], #16]\n\t"               \
+  "ldr q30, [%[f], #32]\n\t"               \
+  "ldr d24, [%[row], #0]\n\t"              \
+  "ldr x13, [%[row], #8]\n\t"              \
+  "ins v24.d[1], x13\n\t"                  \
+  "ldr d25, [%[row], #16]\n\t"             \
+  "ldr x14, [%[row], #24]\n\t"             \
+  "ins v25.d[1], x14\n\t"                  \
+  "ldr d26, [%[row], #32]\n\t"             \
+  "ldr w15, [%[row], #40]\n\t"             \
+  "ins v26.s[2], w15\n\t"                  \
+  "mov v23.16b, v26.16b\n\t"               \
+  "1:\n\t"                                 \
+  "sdot v0.4s, v28.16b, v24.4b[0]\n\t"     \
+  "ldr d31, [%[f], #48]\n\t"               \
+  "sdot v4.4s, v28.16b, v24.4b[2]\n\t"     \
+  "mov v26.16b, v23.16b\n\t"               \
+  "sdot v8.4s, v28.16b, v25.4b[0]\n\t"     \
+  "ldr x12, [%[f], #56]\n\t"               \
+  "sdot v12.4s, v28.16b, v25.4b[2]\n\t"    \
+  "add x9, %[f], #192\n\t"                 \
+  "sdot v16.4s, v28.16b, v26.4b[0]\n\t"    \
+  "ins v31.d[1], x12\n\t"                  \
+  "sdot v1.4s, v29.16b, v24.4b[0]\n\t"     \
+  "ldr d28, [%[f], #64]\n\t"               \
+  "sdot v5.4s, v29.16b, v24.4b[2]\n\t"     \
+  "subs w10, w10, #1\n\t"                  \
+  "sdot v9.4s, v29.16b, v25.4b[0]\n\t"     \
+  "ldr x12, [%[f], #72]\n\t"               \
+  "sdot v13.4s, v29.16b, v25.4b[2]\n\t"    \
+  "csel x11, %[d], %[sh], eq\n\t"          \
+  "sdot v17.4s, v29.16b, v26.4b[0]\n\t"    \
+  "ins v28.d[1], x12\n\t"                  \
+  "sdot v2.4s, v30.16b, v24.4b[0]\n\t"     \
+  "ldr d29, [%[f], #80]\n\t"               \
+  "sdot v6.4s, v30.16b, v24.4b[2]\n\t"     \
+  "csel w10, %w[fh], w10, eq\n\t"          \
+  "sdot v10.4s, v30.16b, v25.4b[0]\n\t"    \
+  "ldr x12, [%[f], #88]\n\t"               \
+  "sdot v14.4s, v30.16b, v25.4b[2]\n\t"    \
+  "add x8, %[row], x11\n\t"                \
+  "sdot v18.4s, v30.16b, v26.4b[0]\n\t"    \
+  "ins v29.d[1], x12\n\t"                  \
+  "sdot v3.4s, v31.16b, v24.4b[0]\n\t"     \
+  "ldr d30, [%[f], #96]\n\t"               \
+  "sdot v7.4s, v31.16b, v24.4b[2]\n\t"     \
+  "cmp %[n], #1\n\t"                       \
+  "sdot v11.4s, v31.16b, v25.4b[0]\n\t"    \
+  "ldr x12, [%[f], #104]\n\t"              \
+  "sdot v15.4s, v31.16b, v25.4b[2]\n\t"    \
+  "csel x8, %[row], x8, eq\n\t"            \
+  "sdot v19.4s, v31.16b, v26.4b[0]\n\t"    \
+  "ins v30.d[1], x12\n\t"                  \
+  "csel x9, %[f], x9, eq\n\t"              \
+  "sdot v0.4s, v28.16b, v24.4b[1]\n\t"     \
+  "ldr d31, [%[f], #112]\n\t"              \
+  "sdot v4.4s, v28.16b, v24.4b[3]\n\t"     \
+  "ldr d27, [x8, #0]\n\t"                  \
+  "sdot v8.4s, v28.16b, v25.4b[1]\n\t"     \
+  "ldr x12, [%[f], #120]\n\t"              \
+  "sdot v12.4s, v28.16b, v25.4b[3]\n\t"    \
+  "ldr x13, [x8, #8]\n\t"                  \
+  "sdot v16.4s, v28.16b, v26.4b[1]\n\t"    \
+  "ins v31.d[1], x12\n\t"                  \
+  "sdot v1.4s, v29.16b, v24.4b[1]\n\t"     \
+  "ldr d28, [%[f], #128]\n\t"              \
+  "sdot v5.4s, v29.16b, v24.4b[3]\n\t"     \
+  "ldr d22, [x8, #16]\n\t"                 \
+  "sdot v9.4s, v29.16b, v25.4b[1]\n\t"     \
+  "ldr x12, [%[f], #136]\n\t"              \
+  "sdot v13.4s, v29.16b, v25.4b[3]\n\t"    \
+  "ldr x14, [x8, #24]\n\t"                 \
+  "sdot v17.4s, v29.16b, v26.4b[1]\n\t"    \
+  "ins v28.d[1], x12\n\t"                  \
+  "ldr d23, [x8, #32]\n\t"                 \
+  "ldr w15, [x8, #40]\n\t"                 \
+  "sdot v2.4s, v30.16b, v24.4b[1]\n\t"     \
+  "ldr d29, [%[f], #144]\n\t"              \
+  "sdot v6.4s, v30.16b, v24.4b[3]\n\t"     \
+  "ins v27.d[1], x13\n\t"                  \
+  "sdot v10.4s, v30.16b, v25.4b[1]\n\t"    \
+  "ldr x12, [%[f], #152]\n\t"              \
+  "sdot v14.4s, v30.16b, v25.4b[3]\n\t"    \
+  "ins v22.d[1], x14\n\t"                  \
+  "sdot v18.4s, v30.16b, v26.4b[1]\n\t"    \
+  "ins v29.d[1], x12\n\t"                  \
+  "sdot v3.4s, v31.16b, v24.4b[1]\n\t"     \
+  "ldr d30, [%[f], #160]\n\t"              \
+  "sdot v7.4s, v31.16b, v24.4b[3]\n\t"     \
+  "ins v23.s[2], w15\n\t"                  \
+  "sdot v11.4s, v31.16b, v25.4b[1]\n\t"    \
+  "ldr x12, [%[f], #168]\n\t"              \
+  "sdot v15.4s, v31.16b, v25.4b[3]\n\t"    \
+  "sdot v19.4s, v31.16b, v26.4b[1]\n\t"    \
+  "ins v30.d[1], x12\n\t"                  \
+  "sdot v0.4s, v28.16b, v24.4b[2]\n\t"     \
+  "ldr d31, [%[f], #176]\n\t"              \
+  "sdot v4.4s, v28.16b, v25.4b[0]\n\t"     \
+  "sdot v8.4s, v28.16b, v25.4b[2]\n\t"     \
+  "ldr x12, [%[f], #184]\n\t"              \
+  "sdot v12.4s, v28.16b, v26.4b[0]\n\t"    \
+  "sdot v16.4s, v28.16b, v26.4b[2]\n\t"    \
+  "ins v31.d[1], x12\n\t"                  \
+  "sdot v1.4s, v29.16b, v24.4b[2]\n\t"     \
+  "ldr d28, [x9, #0]\n\t"                  \
+  "sdot v5.4s, v29.16b, v25.4b[0]\n\t"     \
+  "mov %[row], x8\n\t"                     \
+  "sdot v9.4s, v29.16b, v25.4b[2]\n\t"     \
+  "ldr x12, [x9, #8]\n\t"                  \
+  "sdot v13.4s, v29.16b, v26.4b[0]\n\t"    \
+  "mov %[f], x9\n\t"                       \
+  "sdot v17.4s, v29.16b, v26.4b[2]\n\t"    \
+  "ins v28.d[1], x12\n\t"                  \
+  "sdot v2.4s, v30.16b, v24.4b[2]\n\t"     \
+  "ldr d29, [x9, #16]\n\t"                 \
+  "sdot v6.4s, v30.16b, v25.4b[0]\n\t"     \
+  "subs %[n], %[n], #1\n\t"                \
+  "sdot v10.4s, v30.16b, v25.4b[2]\n\t"    \
+  "ldr x12, [x9, #24]\n\t"                 \
+  "sdot v14.4s, v30.16b, v26.4b[0]\n\t"    \
+  "sdot v18.4s, v30.16b, v26.4b[2]\n\t"    \
+  "ins v29.d[1], x12\n\t"                  \
+  "sdot v3.4s, v31.16b, v24.4b[2]\n\t"     \
+  "ldr d30, [x9, #32]\n\t"                 \
+  "sdot v7.4s, v31.16b, v25.4b[0]\n\t"     \
+  "sdot v11.4s, v31.16b, v25.4b[2]\n\t"    \
+  "ldr x12, [x9, #40]\n\t"                 \
+  "mov v24.16b, v27.16b\n\t"               \
+  "sdot v15.4s, v31.16b, v26.4b[0]\n\t"    \
+  "sdot v19.4s, v31.16b, v26.4b[2]\n\t"    \
+  "ins v30.d[1], x12\n\t"                  \
+  "mov v25.16b, v22.16b\n\t"               \
+  "b.ne 1b\n\t"                            \
+  "stp q0, q1, [%[out], #0]\n\t"           \
+  "stp q2, q3, [%[out], #32]\n\t"          \
+  "stp q4, q5, [%[out], #64]\n\t"          \
+  "stp q6, q7, [%[out], #96]\n\t"          \
+  "stp q8, q9, [%[out], #128]\n\t"         \
+  "stp q10, q11, [%[out], #160]\n\t"       \
+  "stp q12, q13, [%[out], #192]\n\t"       \
+  "stp q14, q15, [%[out], #224]\n\t"       \
+  "stp q16, q17, [%[out], #256]\n\t"       \
+  "stp q18, q19, [%[out], #288]\n\t"       \
+  ""

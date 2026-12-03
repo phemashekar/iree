@@ -3301,6 +3301,15 @@ static int64_t getDataTiledConvOWVectorSize(linalg::GenericOp convOp,
       auto cDims = linalg::inferConvolutionDims(convOp);
       bool unitStrideW = succeeded(cDims) && cDims->strides.size() == 2 &&
                          cDims->strides[1] == 1;
+      // The hand-scheduled stride-2 kernels of the 6x16x4 tile compute at
+      // most 5 columns per call.
+      if (clExptConvI8OWTile == ExptConvOWTile::Cost && succeeded(cDims) &&
+          cDims->strides.size() == 2 && cDims->strides[1] == 2 &&
+          cDims->filterLoop.size() == 2 &&
+          cast<linalg::LinalgOp>(convOp.getOperation())
+                  .getStaticLoopRanges()[cDims->filterLoop[1]] == 3) {
+        return 5;
+      }
       if (unitStrideW && ShapedType::isStatic(ow)) {
         if (clExptConvI8OWTile == ExptConvOWTile::SevenIfDivides &&
             ow % 7 == 0) {
