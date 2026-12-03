@@ -159,6 +159,89 @@ void iree_uk_conv_nchwc_tile_s8s8s32_6x16x4_arm_64_dotprod(
 }
 
 #undef OW_TILE
+
+// 7-wide variant of the tile above, for full tiles with stride_w == 1 only:
+// an output tile of [OW_TILE=7, k0=16] in 28 accumulators. The entry point
+// selects it when OW is a multiple of 7 (7, 14, 28, 56 and 112 all are), so
+// that such rows have no right-edge tail and need one filter pass fewer.
+//
+// Register budget: 28 accumulators + 2 input vectors leave 2 of the 32 NEON
+// registers, so the 4 SDOT filter operands are loaded one at a time, right
+// before the 7 SDOTs that use them, instead of all 4 up front. The 7
+// contiguous input quads are loaded with two overlapping 16-byte loads
+// (columns 0-3 and 3-6), which stay inside the 7 columns the tile reads.
+#define OW_TILE 7
+
+void iree_uk_conv_nchwc_tile_s8s8s32_7x16x4_arm_64_dotprod(
+    void* IREE_UK_RESTRICT output_panel,
+    const void* IREE_UK_RESTRICT input_panel,
+    const void* IREE_UK_RESTRICT filter_panel,
+    const iree_uk_conv_nchwc_params_t* params) {
+  IREE_UK_ASSERT(params->ow_count == OW_TILE && params->stride_w == 1);
+  iree_uk_int32_t* IREE_UK_RESTRICT out_ptr = (iree_uk_int32_t*)output_panel;
+  const iree_uk_int8_t* IREE_UK_RESTRICT in_ptr =
+      (const iree_uk_int8_t*)input_panel;
+  const iree_uk_int8_t* IREE_UK_RESTRICT f_ptr =
+      (const iree_uk_int8_t*)filter_panel;
+  const iree_uk_index_t IC_outer = params->IC_outer;
+  const iree_uk_index_t FH = params->FH;
+  const iree_uk_index_t FW = params->FW;
+
+  const iree_uk_index_t in_stride_h = params->input_stride_h;
+  const iree_uk_index_t in_stride_ic_outer = params->input_stride_ic_outer;
+  const iree_uk_index_t f_stride_fw = (iree_uk_index_t)K0 * C0;
+  const iree_uk_index_t f_stride_fh = params->filter_stride_fh;
+  const iree_uk_index_t f_stride_ic_outer = params->filter_stride_ic_outer;
+
+  // acc[i][g] lane j holds output[ow + i, OC_GROUP * g + j].
+  int32x4_t acc[OW_TILE][NUM_OC_GROUPS];
+  IREE_UK_UNROLL for (int i = 0; i < OW_TILE; ++i) {
+    IREE_UK_UNROLL for (int g = 0; g < NUM_OC_GROUPS; ++g) {
+      if (params->flags & IREE_UK_FLAG_CONV_NCHWC_ACCUMULATE) {
+        acc[i][g] = vld1q_s32(out_ptr + i * K0 + g * OC_GROUP);
+      } else {
+        acc[i][g] = vdupq_n_s32(0);
+      }
+    }
+  }
+
+  for (iree_uk_index_t ic_o = 0; ic_o < IC_outer; ++ic_o) {
+    const iree_uk_int8_t* in_ic = in_ptr + ic_o * in_stride_ic_outer;
+    const iree_uk_int8_t* f_ic = f_ptr + ic_o * f_stride_ic_outer;
+
+    for (iree_uk_index_t fh = 0; fh < FH; ++fh) {
+      const iree_uk_int8_t* in_h = in_ic + fh * in_stride_h;
+      const iree_uk_int8_t* f_h = f_ic + fh * f_stride_fh;
+
+      for (iree_uk_index_t fw = 0; fw < FW; ++fw) {
+        const iree_uk_int8_t* in_fw = in_h + fw * C0;
+        const iree_uk_int8_t* f_fw = f_h + fw * f_stride_fw;
+
+        // Input quads of columns 0-3 and 3-6.
+        int8x16_t in_0123 = vld1q_s8(in_fw);
+        int8x16_t in_3456 = vld1q_s8(in_fw + 3 * C0);
+        IREE_UK_UNROLL for (int g = 0; g < NUM_OC_GROUPS; ++g) {
+          int8x16_t filter = vld1q_s8(f_fw + g * OC_GROUP * C0);
+          acc[0][g] = vdotq_laneq_s32(acc[0][g], filter, in_0123, 0);
+          acc[1][g] = vdotq_laneq_s32(acc[1][g], filter, in_0123, 1);
+          acc[2][g] = vdotq_laneq_s32(acc[2][g], filter, in_0123, 2);
+          acc[3][g] = vdotq_laneq_s32(acc[3][g], filter, in_0123, 3);
+          acc[4][g] = vdotq_laneq_s32(acc[4][g], filter, in_3456, 1);
+          acc[5][g] = vdotq_laneq_s32(acc[5][g], filter, in_3456, 2);
+          acc[6][g] = vdotq_laneq_s32(acc[6][g], filter, in_3456, 3);
+        }
+      }
+    }
+  }
+
+  IREE_UK_UNROLL for (int i = 0; i < OW_TILE; ++i) {
+    IREE_UK_UNROLL for (int g = 0; g < NUM_OC_GROUPS; ++g) {
+      vst1q_s32(out_ptr + i * K0 + g * OC_GROUP, acc[i][g]);
+    }
+  }
+}
+
+#undef OW_TILE
 #undef K0
 #undef C0
 #undef OC_GROUP

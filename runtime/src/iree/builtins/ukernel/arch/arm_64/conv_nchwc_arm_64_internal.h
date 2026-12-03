@@ -21,4 +21,13 @@
 
 #undef IREE_UK_CONV_NCHWC_TILE
 
+// 7-wide variant of the s8s8s32 6x16x4 dotprod tile, for full tiles with
+// stride_w == 1 only. Not in the tile list: the entry point selects it by
+// output width on top of the (type, k0, c0, CPU feature) match.
+void iree_uk_conv_nchwc_tile_s8s8s32_7x16x4_arm_64_dotprod(
+    void* IREE_UK_RESTRICT output_panel,
+    const void* IREE_UK_RESTRICT input_panel,
+    const void* IREE_UK_RESTRICT filter_panel,
+    const iree_uk_conv_nchwc_params_t* params);
+
 #endif  // IREE_BUILTINS_UKERNEL_ARCH_ARM_64_CONV_NCHWC_ARM_64_INTERNAL_H_

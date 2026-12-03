@@ -45,5 +45,16 @@ iree_uk_conv_nchwc_tile_selection_t iree_uk_conv_nchwc_select_tile_func_arch(
 
 #include "iree/builtins/ukernel/arch/arm_64/conv_nchwc_arm_64_tiles.inl"
 
+#ifdef IREE_UK_BUILD_ARM_64_DOTPROD
+  // Prefer the 7-wide s8s8s32 dotprod tile when it divides the output width
+  // (unit stride_w only): the row then has no right-edge tail.
+  if (type == iree_uk_conv_nchwc_type_s8s8s32 && params->k0 == 16 &&
+      params->c0 == 4 && iree_uk_cpu_arm_64_dotprod(params->cpu_data) &&
+      params->stride_w == 1 && params->OW % 7 == 0) {
+    selection.tile_func = iree_uk_conv_nchwc_tile_s8s8s32_7x16x4_arm_64_dotprod;
+    selection.ow_tile = 7;
+  }
+#endif
+
   return selection;
 }
