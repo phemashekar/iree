@@ -29,7 +29,9 @@ if(_IREE_UKERNEL_BITCODE_BUILD_ARM_64)
 UKERNEL_ARM_64_INTERNAL_HEADERS = [
     "common_arm_64.h",
     "conv_nchwc_arm_64_internal.h",
+    "conv_nchwc_arm_64_dotprod_fw3.inl",
     "conv_nchwc_arm_64_tiles.inl",
+    "mmt4d_arm_64_dotprod_8x8x4.inl",
     "mmt4d_arm_64_internal.h",
     "mmt4d_arm_64_tiles.inl",
     "pack_arm_64_internal.h",
