@@ -2087,6 +2087,67 @@ getPackVectorTileSizes(mlir::FunctionOpInterface entryPointFn,
   return tileSizes;
 }
 
+/// Pack ops are copies, so distribution decides their memory access pattern.
+/// The generic heuristic splits every dimension at `clDefaultDistTileSize`,
+/// which for an NHWC->NCHWc activation pack cuts the innermost (contiguous)
+/// source dimension into short runs and makes each workgroup sweep a block far
+/// larger than L2 once per channel block, re-reading every source cache line
+/// from the outer cache. Instead keep the innermost source dimensions whole,
+/// as many as fit in a cache-sized source block, and leave only the outer
+/// dimensions to be tiled. Measured on Cortex-A55 for a 106x106x64 f32 ->
+/// 8x106x106x8 pack: 3.65 ms -> 1.27 ms (a hand-written NEON copy: 1.2 ms).
+static void
+setPackDistributionBoundsForLocality(linalg::PackOp op,
+                                     DistributionHeuristicConfig &distConfig) {
+  constexpr int64_t kSourceBlockBytes = 32 * 1024;
+  ShapedType srcType = op.getSourceType();
+  if (!srcType.hasStaticShape() ||
+      llvm::any_of(op.getMixedTiles(), llvm::IsaPred<Value>)) {
+    return;
+  }
+  ArrayRef<int64_t> srcShape = srcType.getShape();
+  int64_t srcRank = srcType.getRank();
+  int64_t elemBytes =
+      llvm::divideCeil(srcType.getElementTypeBitWidth(), /*Denominator=*/8);
+  llvm::SmallDenseMap<int64_t, int64_t> innerTileOfDim;
+  for (auto [pos, size] :
+       llvm::zip_equal(op.getInnerDimsPos(), op.getStaticInnerTiles())) {
+    innerTileOfDim[pos] = size;
+  }
+  // Walk the source dims from the innermost outwards. The dims up to and
+  // including the innermost untiled one form the contiguous run of the source
+  // (a pixel's channels and the row of pixels for NHWC): always keep those
+  // whole, whatever their size, so the copy streams. Beyond that, keep a dim
+  // whole only while the workgroup's source block stays within budget. Sizes
+  // are in packed units (one unit of a tiled dim is one inner tile).
+  SmallVector<int64_t> unitsPerSrcDim(srcRank, 1);
+  int64_t blockBytes = elemBytes;
+  bool inContiguousRun = true;
+  for (int64_t d = srcRank - 1; d >= 0; --d) {
+    int64_t tile = innerTileOfDim.lookup(d);
+    int64_t units = tile ? llvm::divideCeil(srcShape[d], tile) : srcShape[d];
+    int64_t bytesPerUnit = blockBytes * (tile ? tile : 1);
+    int64_t keep =
+        inContiguousRun
+            ? units
+            : std::clamp<int64_t>(kSourceBlockBytes / bytesPerUnit, 1, units);
+    unitsPerSrcDim[d] = keep;
+    blockBytes = bytesPerUnit * keep;
+    if (!tile) {
+      inContiguousRun = false;
+    }
+  }
+  // The distribution loops are the packed outer dims, i.e. the source dims
+  // after `outer_dims_perm`.
+  ArrayRef<int64_t> outerDimsPerm = op.getOuterDimsPerm();
+  distConfig.minTileSizes.resize(srcRank, 1);
+  for (int64_t i = 0; i < srcRank; ++i) {
+    int64_t srcDim = outerDimsPerm.empty() ? i : outerDimsPerm[i];
+    distConfig.minTileSizes[i] = unitsPerSrcDim[srcDim];
+    distConfig.maxTileSizes[i] = unitsPerSrcDim[srcDim];
+  }
+}
+
 static LogicalResult setRootConfig(mlir::FunctionOpInterface entryPointFn,
                                    linalg::PackOp op) {
   assert(!getLoweringConfig(op) && "expected lowering_config is not set");
@@ -2112,11 +2173,15 @@ static LogicalResult setRootConfig(mlir::FunctionOpInterface entryPointFn,
   for (auto pos : dimPos) {
     distConfig.vectorSizeHints[pos] = vectorSize;
   }
-  // Note that, unlike the matmul ops itself (e.g. mmt4d), we do not take the
-  // inner tile sizes into account here. As PackOp is an element-wise op, the
-  // only reason to need multiple tiles is to distribute work to multiple
-  // threads. Memory locality should not be a concern; if it were a concern,
-  // that would be a codegen bug (suboptimal traversal within the tile).
+  auto target = IREE::HAL::ExecutableTargetAttr::lookup(entryPointFn);
+  DictionaryAttr targetConfig = target ? target.getConfiguration() : nullptr;
+  // Memory locality of the traversal is decided by the distribution tiles
+  // (the workgroup loop nest walks them in order); on the targets that
+  // decompose the pack into plain copies, bound them for locality. The x86
+  // and risc-v backends keep the generic heuristic for now.
+  if (targetConfig && !isX86(targetConfig) && !isRISCV(targetConfig)) {
+    setPackDistributionBoundsForLocality(op, distConfig);
+  }
   SmallVector<int64_t> distTileSizes =
       getDefaultDistributedLevelTileSizes(op, distConfig);
 
@@ -2124,8 +2189,6 @@ static LogicalResult setRootConfig(mlir::FunctionOpInterface entryPointFn,
   // by tensor.pad op), so we do not decompose the cases. The x86 and risc-v
   // backends prefer to not decompose the ops.
   DictionaryAttr pipelineConfig;
-  auto target = IREE::HAL::ExecutableTargetAttr::lookup(entryPointFn);
-  DictionaryAttr targetConfig = target ? target.getConfiguration() : nullptr;
   bool hasDynamicInnerTile =
       llvm::any_of(op.getMixedTiles(), llvm::IsaPred<Value>);
   if (!hasDynamicInnerTile && targetConfig && !isX86(targetConfig) &&

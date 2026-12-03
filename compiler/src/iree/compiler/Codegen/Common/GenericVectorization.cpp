@@ -213,6 +213,24 @@ void GenericVectorizationPass::runOnOperation() {
     if (!vectorizeMapStore && isa<IREE::LinalgExt::MapStoreOp>(operation)) {
       return;
     }
+    // A tensor.insert_slice is a block copy. Vectorize it only on request and
+    // only when the copied block is small enough to be a vector; large blocks
+    // are better left to bufferization (memcpy).
+    if (auto sliceOp = dyn_cast<tensor::InsertSliceOp>(operation)) {
+      if (!vectorizeInsertSlices) {
+        return;
+      }
+      // The pipelines that enable this leave maxVectorSize at its default, so
+      // bound the block independently: 1024 elements is already far beyond
+      // the register file and anything bigger is a memcpy, not a vector.
+      constexpr int64_t kMaxInsertSliceVectorElements = 1024;
+      ShapedType srcType = sliceOp.getSourceType();
+      if (!srcType.hasStaticShape() ||
+          srcType.getNumElements() >= maxVectorSize ||
+          srcType.getNumElements() > kMaxInsertSliceVectorElements) {
+        return;
+      }
+    }
     candidates.push_back(op);
   });
 

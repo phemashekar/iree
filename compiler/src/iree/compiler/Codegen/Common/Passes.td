@@ -683,7 +683,10 @@ def GenericVectorizationPass :
             /*default=*/"2147483647",
            "Max vector size allowed to avoid creating large vectors.">,
     Option<"vectorizeMapStore", "vectorize-map-store", "bool", /*default=*/"false",
-      "Enable vectorization of iree_linalg_ext.map_store operations via VectorizableOpInterface.">
+      "Enable vectorization of iree_linalg_ext.map_store operations via VectorizableOpInterface.">,
+    Option<"vectorizeInsertSlices", "vectorize-insert-slices", "bool", /*default=*/"false",
+      "Enable vectorization of static tensor.insert_slice block copies (e.g. the"
+      " remains of decomposed pack/unpack ops) into transfer_read/transfer_write.">
   ];
   let dependentDialects = [
     "::mlir::arith::ArithDialect"

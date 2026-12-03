@@ -1187,6 +1187,43 @@ struct PadOpVectorizationModel
   }
 };
 
+/// External model for tensor::InsertSliceOp. A static, unit-stride
+/// insert_slice is a (possibly rank-changing) block copy; upstream
+/// linalg::vectorize turns it into a vector.transfer_read/transfer_write pair.
+/// Decomposed pack/unpack ops whose inner tile needs no transposition reduce to
+/// exactly this op, and without vectorization it bufferizes to a scalar copy
+/// loop. Only the static form is handled: the read is sized by the source
+/// shape and the write is in-bounds by construction.
+struct InsertSliceOpVectorizationModel
+    : VectorizableOpInterface::ExternalModel<InsertSliceOpVectorizationModel,
+                                             tensor::InsertSliceOp> {
+
+  bool isVectorizable(Operation *op, ArrayRef<int64_t> vectorSizes,
+                      ArrayRef<bool> scalableDims,
+                      DictionaryAttr options) const {
+    auto sliceOp = cast<tensor::InsertSliceOp>(op);
+    if (!sliceOp.getSourceType().hasStaticShape() ||
+        !sliceOp.getDestType().hasStaticShape() || !sliceOp.hasUnitStride()) {
+      return false;
+    }
+    return succeeded(
+        linalg::vectorizeOpPrecondition(op, vectorSizes, scalableDims));
+  }
+
+  FailureOr<SmallVector<Value>> vectorize(Operation *op, RewriterBase &rewriter,
+                                          ArrayRef<int64_t> vectorSizes,
+                                          ArrayRef<bool> scalableDims,
+                                          DictionaryAttr options) const {
+    FailureOr<linalg::VectorizationResult> result =
+        linalg::vectorize(rewriter, op, vectorSizes, scalableDims);
+
+    if (failed(result)) {
+      return failure();
+    }
+    return result->replacements;
+  }
+};
+
 /// External model for IREE::Codegen::InnerTiledOp. Reads tensor operands into
 /// vectors, creates a vector-semantic InnerTiledOp, and writes results back.
 struct InnerTiledOpVectorizationModel
@@ -1646,6 +1683,8 @@ void registerVectorizableOpInterfaceExternalModels(DialectRegistry &registry) {
   // Upstream tensor ops.
   registry.addExtension(+[](MLIRContext *ctx, tensor::TensorDialect *dialect) {
     tensor::PadOp::attachInterface<PadOpVectorizationModel>(*ctx);
+    tensor::InsertSliceOp::attachInterface<InsertSliceOpVectorizationModel>(
+        *ctx);
   });
 }
 

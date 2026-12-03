@@ -428,6 +428,10 @@ void addCPUDataTilingPipeline(OpPassManager &funcPassManager,
     options.enableVectorMasking = pipelineOpt.enableVectorMasking;
     options.vectorizeToTransferGather =
         pipelineOpt.cpuOpts.enableTransferGather;
+    // Decomposed pack/unpack tiles whose inner tile needs no transposition are
+    // plain tensor.insert_slice copies; vectorize them instead of leaving them
+    // to bufferization, which emits a scalar copy loop.
+    options.vectorizeInsertSlices = true;
     funcPassManager.addPass(createGenericVectorizationPass(options));
     funcPassManager.addPass(createOptimizeTensorInsertExtractSlicesPass());
     funcPassManager.addPass(createCanonicalizerPass());
