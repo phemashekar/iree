@@ -137,7 +137,7 @@ static llvm::cl::opt<bool> clExptConvUkernelPeel(
                    "dispatches."),
     llvm::cl::init(true), llvm::cl::Hidden);
 
-enum class ExptConvOWTile { Six, SevenIfDivides, Seven };
+enum class ExptConvOWTile { Six, SevenIfDivides, SevenIfFewerCalls, Seven };
 static llvm::cl::opt<ExptConvOWTile> clExptConvI8OWTile(
     "iree-llvmcpu-experimental-conv-i8-ow-tile",
     llvm::cl::desc("OW vector tile of unit-stride s8s8s32 data-tiled convs "
@@ -146,6 +146,9 @@ static llvm::cl::opt<ExptConvOWTile> clExptConvI8OWTile(
         clEnumValN(ExptConvOWTile::Six, "6", "Always 6."),
         clEnumValN(ExptConvOWTile::SevenIfDivides, "7div",
                    "7 when the static OW is a multiple of 7, 6 otherwise."),
+        clEnumValN(ExptConvOWTile::SevenIfFewerCalls, "7calls",
+                   "7 when it needs fewer ukernel calls per output row than 6 "
+                   "(ceil(OW / 7) < ceil(OW / 6)), 6 otherwise."),
         clEnumValN(ExptConvOWTile::Seven, "7",
                    "7 when the static OW is at least 7, 6 otherwise.")),
     llvm::cl::init(ExptConvOWTile::Six), llvm::cl::Hidden);
@@ -3229,6 +3232,10 @@ static int64_t getDataTiledConvOWVectorSize(linalg::GenericOp convOp,
       if (unitStrideW && ShapedType::isStatic(ow)) {
         if (clExptConvI8OWTile == ExptConvOWTile::SevenIfDivides &&
             ow % 7 == 0) {
+          return 7;
+        }
+        if (clExptConvI8OWTile == ExptConvOWTile::SevenIfFewerCalls &&
+            llvm::divideCeil(ow, 7) < llvm::divideCeil(ow, 6)) {
           return 7;
         }
         if (clExptConvI8OWTile == ExptConvOWTile::Seven && ow >= 7) {
