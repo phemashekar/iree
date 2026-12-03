@@ -137,7 +137,13 @@ static llvm::cl::opt<bool> clExptConvUkernelPeel(
                    "dispatches."),
     llvm::cl::init(true), llvm::cl::Hidden);
 
-enum class ExptConvOWTile { Six, SevenIfDivides, SevenIfFewerCalls, Seven };
+enum class ExptConvOWTile {
+  Six,
+  SevenIfDivides,
+  SevenIfFewerCalls,
+  Seven,
+  Cost
+};
 static llvm::cl::opt<ExptConvOWTile> clExptConvI8OWTile(
     "iree-llvmcpu-experimental-conv-i8-ow-tile",
     llvm::cl::desc("OW vector tile of unit-stride s8s8s32 data-tiled convs "
@@ -150,7 +156,10 @@ static llvm::cl::opt<ExptConvOWTile> clExptConvI8OWTile(
                    "7 when it needs fewer ukernel calls per output row than 6 "
                    "(ceil(OW / 7) < ceil(OW / 6)), 6 otherwise."),
         clEnumValN(ExptConvOWTile::Seven, "7",
-                   "7 when the static OW is at least 7, 6 otherwise.")),
+                   "7 when the static OW is at least 7, 6 otherwise."),
+        clEnumValN(ExptConvOWTile::Cost, "cost",
+                   "For 3-wide filters, 7 when the measured Cortex-A55 cost of "
+                   "an output row is lower than with 6; 6 otherwise.")),
     llvm::cl::init(ExptConvOWTile::Six), llvm::cl::Hidden);
 
 enum class ExptConvMasking { Default, On, Off };
@@ -3240,6 +3249,22 @@ static int64_t getDataTiledConvOWVectorSize(linalg::GenericOp convOp,
         }
         if (clExptConvI8OWTile == ExptConvOWTile::Seven && ow >= 7) {
           return 7;
+        }
+        if (clExptConvI8OWTile == ExptConvOWTile::Cost && ow >= 7 &&
+            cDims->filterLoop.size() == 2 &&
+            cast<linalg::LinalgOp>(convOp.getOperation())
+                    .getStaticLoopRanges()[cDims->filterLoop[1]] == 3) {
+          // Cycles per (ic_outer, fh) pass of the hand-scheduled FW == 3
+          // kernels, measured L1-resident on a Cortex-A55: the 6-wide body
+          // family by width (index), and the 7-wide body. A row costs its
+          // full tiles plus one tail of the 6-wide family.
+          static const int64_t kCost6[] = {0, 42, 49, 61, 60, 74, 80};
+          static const int64_t kCost7 = 101;
+          int64_t rowCost6 = (ow / 6) * kCost6[6] + kCost6[ow % 6];
+          int64_t rowCost7 = (ow / 7) * kCost7 + kCost6[ow % 7];
+          if (rowCost7 < rowCost6) {
+            return 7;
+          }
         }
       }
       return 6;
