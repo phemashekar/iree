@@ -4,6 +4,8 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include <numeric>
+
 #include "iree/compiler/Codegen/Common/PassUtils.h"
 #include "iree/compiler/Codegen/Common/Transforms.h"
 #include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenAttrs.h"
@@ -18,6 +20,8 @@
 #include "iree/compiler/Dialect/Util/IR/UtilDialect.h"
 #include "iree/compiler/Dialect/Util/IR/UtilOps.h"
 #include "iree/schemas/instruments/dispatch.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Mutex.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
@@ -1017,6 +1021,335 @@ public:
   }
 };
 
+/// Experiment: arith.mulsi_extended on n-D i32 vectors as a multiply in the
+/// 2x wide type. The arith-to-LLVM conversion only handles scalars and 1-D
+/// vectors, so without this the 32-bit tosa.apply_scale lowering silently
+/// falls back to the 64-bit one on the n-D vectors of data-tiled dispatches.
+struct ExpandMulSIExtendedToWide
+    : public OpRewritePattern<arith::MulSIExtendedOp> {
+  using Base::Base;
+
+  LogicalResult matchAndRewrite(arith::MulSIExtendedOp op,
+                                PatternRewriter &rewriter) const override {
+    auto type = dyn_cast<VectorType>(op.getLhs().getType());
+    if (!type || type.getRank() < 2 || type.isScalable() ||
+        !type.getElementType().isInteger(32)) {
+      return failure();
+    }
+    Location loc = op.getLoc();
+    VectorType wide = VectorType::get(type.getShape(), rewriter.getI64Type());
+    Value product = arith::MulIOp::create(
+        rewriter, loc, arith::ExtSIOp::create(rewriter, loc, wide, op.getLhs()),
+        arith::ExtSIOp::create(rewriter, loc, wide, op.getRhs()));
+    Value shift = arith::ConstantOp::create(
+        rewriter, loc,
+        SplatElementsAttr::get(wide, rewriter.getI64IntegerAttr(32)));
+    Value low = arith::TruncIOp::create(rewriter, loc, type, product);
+    Value high = arith::TruncIOp::create(
+        rewriter, loc, type,
+        arith::ShRSIOp::create(rewriter, loc, product, shift));
+    rewriter.replaceOp(op, {low, high});
+    return success();
+  }
+};
+
+// Experiment switch (not for upstream as is): which tosa.apply_scale lowering
+// AArch64 uses. Lets one compiler binary produce every variant of the study.
+enum class ExptApplyScale {
+  Default,
+  Mlir32,
+  Neon,
+  NeonPc32,
+  NeonSafe,
+  NeonOne
+};
+static llvm::cl::opt<ExptApplyScale> clExptApplyScale(
+    "iree-llvmcpu-experimental-apply-scale",
+    llvm::cl::desc("AArch64 experiment: tosa.apply_scale lowering."),
+    llvm::cl::values(
+        clEnumValN(ExptApplyScale::Default, "default",
+                   "MLIR's generic 64-bit lowering (current behavior)."),
+        clEnumValN(ExptApplyScale::Mlir32, "mlir32",
+                   "MLIR's 32-bit lowering (arith.mulsi_extended)."),
+        clEnumValN(ExptApplyScale::Neon, "neon",
+                   "NEON lowering: 32-bit forms for constant splat shifts, "
+                   "smull + 64-bit srshl otherwise."),
+        clEnumValN(ExptApplyScale::NeonPc32, "neon-pc32",
+                   "neon, plus a 32-bit form for per-lane shifts that ASSUMES "
+                   "every shift is >= 31 (upper-bound experiment, not safe "
+                   "in general)."),
+        clEnumValN(ExptApplyScale::NeonSafe, "neon-s",
+                   "neon, with the per-lane 32-bit form that is valid for "
+                   "every TOSA shift instead of the 64-bit srshl form."),
+        clEnumValN(ExptApplyScale::NeonOne, "neon1",
+                   "Only the per-lane 32-bit form, also for constant "
+                   "shifts (no special cases).")),
+    llvm::cl::init(ExptApplyScale::Default), llvm::cl::Hidden);
+
+/// Emits tosa.apply_scale for 4 lanes: `value`, `multiplier` of type
+/// vector<4xi32>, `shift` of type vector<4xi8>. Exact for every shift:
+///   result = (value * multiplier + round) >> shift           (64-bit)
+///   round  = 2^(shift - 1) [+- 2^30 when double rounding and shift > 31]
+/// The +-2^30 term is added to the 64-bit product; the remaining rounding
+/// right shift is one NEON instruction per two lanes (srshl by -shift), which
+/// has no generic counterpart and is the reason for the intrinsic. Everything
+/// else is generic and selects to smull/smull2, saddw/saddw2 and uzp1.
+///
+/// When the shift is the same compile-time constant for all lanes (per-tensor
+/// quantization), 32-bit forms are used instead; with q = high half of the
+/// doubled product (sqdmulh, or sqrdmulh when rounded at bit 30) and
+/// r = shift - 31, all exact (multiplier >= 0 as TOSA requires):
+///   shift == 31:                   sqrdmulh(value, multiplier)
+///   shift >= 32, double rounding:  rounding_shr(sqrdmulh + (value >> 31), r)
+///   shift >= 32, single rounding:  rounding_shr(sqdmulh, r)
+///   multiplier == 2^k (not double rounding with shift > 31):
+///     value << (k - shift) or rounding_shr(value, shift - k)
+static Value buildNeonApplyScale4(OpBuilder &b, Location loc, Value value,
+                                  Value multiplier, Value shift,
+                                  bool doubleRound,
+                                  std::optional<int64_t> constMultiplier,
+                                  std::optional<int64_t> constShift) {
+  Type i32 = b.getI32Type();
+  Type i64 = b.getI64Type();
+  VectorType v4i32 = VectorType::get({4}, i32);
+  VectorType v2i32 = VectorType::get({2}, i32);
+  VectorType v2i64 = VectorType::get({2}, i64);
+  auto splat = [&](VectorType type, int64_t v) -> Value {
+    return arith::ConstantOp::create(
+        b, loc,
+        SplatElementsAttr::get(type,
+                               b.getIntegerAttr(type.getElementType(), v)));
+  };
+  auto intrinsic = [&](StringRef name, Type type, ValueRange args) -> Value {
+    return LLVM::CallIntrinsicOp::create(b, loc, type, b.getStringAttr(name),
+                                         args)
+        .getResult(0);
+  };
+  // Rounding shift right of 32-bit lanes by a constant in [1, 31].
+  auto roundingShr = [&](Value x, int64_t amount) -> Value {
+    return intrinsic("llvm.aarch64.neon.srshl", v4i32,
+                     {x, splat(v4i32, -amount)});
+  };
+  if (constShift && clExptApplyScale != ExptApplyScale::NeonOne) {
+    int64_t s = *constShift;
+    if (constMultiplier && *constMultiplier > 0 &&
+        llvm::isPowerOf2_64(*constMultiplier) && !(doubleRound && s > 31)) {
+      int64_t k = llvm::Log2_64(*constMultiplier);
+      if (s == k) {
+        return value;
+      }
+      if (s < k) {
+        return arith::ShLIOp::create(b, loc, value, splat(v4i32, k - s));
+      }
+      if (s - k <= 31) {
+        return roundingShr(value, s - k);
+      }
+    }
+    if (s == 31) {
+      return intrinsic("llvm.aarch64.neon.sqrdmulh", v4i32,
+                       {value, multiplier});
+    }
+    if (s >= 32 && s <= 62) {
+      if (doubleRound) {
+        Value high =
+            intrinsic("llvm.aarch64.neon.sqrdmulh", v4i32, {value, multiplier});
+        Value sign = arith::ShRSIOp::create(b, loc, value, splat(v4i32, 31));
+        return roundingShr(arith::AddIOp::create(b, loc, high, sign), s - 31);
+      }
+      Value high =
+          intrinsic("llvm.aarch64.neon.sqdmulh", v4i32, {value, multiplier});
+      return roundingShr(high, s - 31);
+    }
+  }
+  Value shift32 = arith::ExtUIOp::create(b, loc, v4i32, shift);
+  if (clExptApplyScale == ExptApplyScale::NeonSafe ||
+      clExptApplyScale == ExptApplyScale::NeonOne) {
+    // One 32-bit form for every shift in [2, 62], with d = 31 - shift:
+    //   x = value << max(d, 0)
+    //   q = sqrdmulh(x, multiplier)       (single rounding, shift > 31:
+    //   sqdmulh) q += (value >> 31) & (shift > 31) (double rounding) result =
+    //   rounding_shr(q, max(-d, 0))
+    // The left shift cannot overflow: TOSA requires
+    // -2^(shift-1) <= value < 2^(shift-1). Constant shifts fold to the
+    // forms above.
+    Value zero = splat(v4i32, 0);
+    Value d = arith::SubIOp::create(b, loc, splat(v4i32, 31), shift32);
+    Value left = arith::MaxSIOp::create(b, loc, d, zero);
+    Value negRight = arith::MinSIOp::create(b, loc, d, zero);
+    Value isLong =
+        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, d, zero);
+    Value x = arith::ShLIOp::create(b, loc, value, left);
+    Value q = intrinsic("llvm.aarch64.neon.sqrdmulh", v4i32, {x, multiplier});
+    if (doubleRound) {
+      Value sign = arith::ShRSIOp::create(b, loc, value, splat(v4i32, 31));
+      Value mask = arith::ExtSIOp::create(b, loc, v4i32, isLong);
+      q = arith::AddIOp::create(b, loc, q,
+                                arith::AndIOp::create(b, loc, sign, mask));
+    } else {
+      Value truncated =
+          intrinsic("llvm.aarch64.neon.sqdmulh", v4i32, {x, multiplier});
+      q = arith::SelectOp::create(b, loc, isLong, truncated, q);
+    }
+    return intrinsic("llvm.aarch64.neon.srshl", v4i32, {q, negRight});
+  }
+  if (clExptApplyScale == ExptApplyScale::NeonPc32) {
+    // Per-lane shifts, all assumed >= 31: the per-lane version of the constant
+    // forms above. Lanes with shift == 31 take sqrdmulh unchanged (the
+    // rounding shift by 0 is the identity and the sign term is masked off).
+    Value isLong = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sgt,
+                                         shift32, splat(v4i32, 31));
+    Value negAmount = arith::SubIOp::create(b, loc, splat(v4i32, 31), shift32);
+    Value rounded =
+        intrinsic("llvm.aarch64.neon.sqrdmulh", v4i32, {value, multiplier});
+    Value high;
+    if (doubleRound) {
+      Value sign = arith::ShRSIOp::create(b, loc, value, splat(v4i32, 31));
+      Value mask = arith::ExtSIOp::create(b, loc, v4i32, isLong);
+      high = arith::AddIOp::create(b, loc, rounded,
+                                   arith::AndIOp::create(b, loc, sign, mask));
+    } else {
+      Value truncated =
+          intrinsic("llvm.aarch64.neon.sqdmulh", v4i32, {value, multiplier});
+      high = arith::SelectOp::create(b, loc, isLong, truncated, rounded);
+    }
+    return intrinsic("llvm.aarch64.neon.srshl", v4i32, {high, negAmount});
+  }
+  Value doubleRoundTerm;
+  if (doubleRound) {
+    // +2^30 for value >= 0, -2^30 for value < 0, 0 for lanes with shift <= 31:
+    // ((value & 0x80000000) | 0x40000000) & (shift > 31 ? -1 : 0).
+    Value isLong = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sgt,
+                                         shift32, splat(v4i32, 31));
+    Value mask = arith::ExtSIOp::create(b, loc, v4i32, isLong);
+    Value sign =
+        arith::AndIOp::create(b, loc, value, splat(v4i32, int64_t(INT32_MIN)));
+    Value term = arith::OrIOp::create(b, loc, sign, splat(v4i32, 1 << 30));
+    doubleRoundTerm = arith::AndIOp::create(b, loc, term, mask);
+  }
+  Value zero64 = splat(v2i64, 0);
+  Value halves[2];
+  for (int h = 0; h < 2; ++h) {
+    int64_t lanes[2] = {2 * h, 2 * h + 1};
+    auto half = [&](Value x) -> Value {
+      return vector::ShuffleOp::create(b, loc, x, x, ArrayRef<int64_t>(lanes));
+    };
+    Value product = arith::MulIOp::create(
+        b, loc, arith::ExtSIOp::create(b, loc, v2i64, half(value)),
+        arith::ExtSIOp::create(b, loc, v2i64, half(multiplier)));
+    if (doubleRoundTerm) {
+      product = arith::AddIOp::create(
+          b, loc, product,
+          arith::ExtSIOp::create(b, loc, v2i64, half(doubleRoundTerm)));
+    }
+    Value negShift = arith::SubIOp::create(
+        b, loc, zero64, arith::ExtUIOp::create(b, loc, v2i64, half(shift32)));
+    Value shifted =
+        intrinsic("llvm.aarch64.neon.srshl", v2i64, {product, negShift});
+    halves[h] = arith::TruncIOp::create(b, loc, v2i32, shifted);
+  }
+  return vector::ShuffleOp::create(b, loc, halves[0], halves[1],
+                                   ArrayRef<int64_t>{0, 1, 2, 3});
+}
+
+/// Applies buildNeonApplyScale4 to every 4-lane chunk of n-D fixed vectors
+/// whose innermost dimension is 4 * 2^k.
+static Value buildNeonApplyScale(OpBuilder &b, Location loc, Value value,
+                                 Value multiplier, Value shift,
+                                 bool doubleRound,
+                                 std::optional<int64_t> constMultiplier,
+                                 std::optional<int64_t> constShift) {
+  auto type = cast<VectorType>(value.getType());
+  if (type.getRank() > 1) {
+    Value result = arith::ConstantOp::create(b, loc, b.getZeroAttr(type));
+    for (int64_t i = 0, e = type.getDimSize(0); i < e; ++i) {
+      ArrayRef<int64_t> pos(i);
+      Value sub = buildNeonApplyScale(
+          b, loc, vector::ExtractOp::create(b, loc, value, pos),
+          vector::ExtractOp::create(b, loc, multiplier, pos),
+          vector::ExtractOp::create(b, loc, shift, pos), doubleRound,
+          constMultiplier, constShift);
+      result = vector::InsertOp::create(b, loc, sub, result, pos);
+    }
+    return result;
+  }
+  int64_t n = type.getDimSize(0);
+  if (n == 4) {
+    return buildNeonApplyScale4(b, loc, value, multiplier, shift, doubleRound,
+                                constMultiplier, constShift);
+  }
+  // Split in two halves of the same type and concatenate the results.
+  SmallVector<int64_t> lo(n / 2), hi(n / 2), all(n);
+  std::iota(lo.begin(), lo.end(), 0);
+  std::iota(hi.begin(), hi.end(), n / 2);
+  std::iota(all.begin(), all.end(), 0);
+  auto part = [&](Value x, ArrayRef<int64_t> lanes) -> Value {
+    return vector::ShuffleOp::create(b, loc, x, x, lanes);
+  };
+  Value resLo = buildNeonApplyScale(b, loc, part(value, lo),
+                                    part(multiplier, lo), part(shift, lo),
+                                    doubleRound, constMultiplier, constShift);
+  Value resHi = buildNeonApplyScale(b, loc, part(value, hi),
+                                    part(multiplier, hi), part(shift, hi),
+                                    doubleRound, constMultiplier, constShift);
+  return vector::ShuffleOp::create(b, loc, resLo, resHi, all);
+}
+
+/// AArch64: replaces tosa.apply_scale on fixed i32 vectors (see
+/// buildNeonApplyScale4). Scalars and other shapes keep the generic lowering.
+class ApplyScaleToNeon : public OpRewritePattern<tosa::ApplyScaleOp> {
+public:
+  using Base::Base;
+
+  LogicalResult matchAndRewrite(tosa::ApplyScaleOp op,
+                                PatternRewriter &rewriter) const override {
+    tosa::RoundingMode roundingMode = op.getRoundingMode();
+    if (roundingMode != tosa::RoundingMode::DOUBLE_ROUND &&
+        roundingMode != tosa::RoundingMode::SINGLE_ROUND) {
+      return failure();
+    }
+    auto resultType = dyn_cast<VectorType>(op.getType());
+    auto valueType = dyn_cast<VectorType>(op.getValue().getType());
+    auto multiplierType = dyn_cast<VectorType>(op.getMultiplier().getType());
+    auto shiftType = dyn_cast<VectorType>(op.getShift().getType());
+    if (!resultType || !valueType || !multiplierType || !shiftType ||
+        resultType.isScalable() || resultType.getRank() == 0) {
+      return failure();
+    }
+    if (!resultType.getElementType().isInteger(32) ||
+        !valueType.getElementType().isInteger(32) ||
+        !multiplierType.getElementType().isInteger(32) ||
+        !shiftType.getElementType().isInteger(8)) {
+      return failure();
+    }
+    int64_t n = resultType.getShape().back();
+    if (n % 4 != 0 || !llvm::isPowerOf2_64(n / 4)) {
+      return failure();
+    }
+    // Value of an operand that is the same constant in every lane.
+    auto constantSplat = [](Value v) -> std::optional<int64_t> {
+      if (auto broadcast = v.getDefiningOp<vector::BroadcastOp>()) {
+        v = broadcast.getSource();
+      }
+      APInt scalar;
+      if (matchPattern(v, m_ConstantInt(&scalar))) {
+        return scalar.getSExtValue();
+      }
+      DenseElementsAttr dense;
+      if (matchPattern(v, m_Constant(&dense)) && dense.isSplat() &&
+          dense.getElementType().isInteger()) {
+        return dense.getSplatValue<APInt>().getSExtValue();
+      }
+      return std::nullopt;
+    };
+    Value result = buildNeonApplyScale(
+        rewriter, op.getLoc(), op.getValue(), op.getMultiplier(), op.getShift(),
+        roundingMode == tosa::RoundingMode::DOUBLE_ROUND,
+        constantSplat(op.getMultiplier()), constantSplat(op.getShift()));
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
 class ConvertToLLVMPass
     : public impl::ConvertToLLVMPassBase<ConvertToLLVMPass> {
 public:
@@ -1116,6 +1449,13 @@ void ConvertToLLVMPass::runOnOperation() {
     vector::populateVectorTransposeLoweringPatterns(
         patterns, defaultOptions.vectorTransposeLowering);
     populateConvertArmNeon2dToIntrPatterns(patterns);
+    if ((clExptApplyScale == ExptApplyScale::Neon ||
+         clExptApplyScale == ExptApplyScale::NeonPc32 ||
+         clExptApplyScale == ExptApplyScale::NeonSafe ||
+         clExptApplyScale == ExptApplyScale::NeonOne) &&
+        targetConfig && isAArch64(targetConfig)) {
+      patterns.add<ApplyScaleToNeon>(patterns.getContext());
+    }
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       return signalPassFailure();
     }
@@ -1160,8 +1500,18 @@ void ConvertToLLVMPass::runOnOperation() {
         (hasZve32xFeature(targetConfig) || hasZve32fFeature(targetConfig)) &&
         !hasVFeature(targetConfig) && !hasZve64xFeature(targetConfig);
   }
-  tosa::populateTosaRescaleToArithConversionPatterns(&patterns, use32BitImpl);
+  // Experiment: MLIR's 32-bit lowering on AArch64. arith.mulsi_extended is
+  // left to the arith-to-LLVM conversion (sext, mul, shift), which the backend
+  // selects to smull/smull2; the 16-bit limb expansion below is for targets
+  // without any 64-bit integer vectors.
+  bool exptMlir32 = clExptApplyScale == ExptApplyScale::Mlir32 &&
+                    targetConfig && isAArch64(targetConfig);
+  tosa::populateTosaRescaleToArithConversionPatterns(&patterns, use32BitImpl ||
+                                                                    exptMlir32);
 
+  if (exptMlir32) {
+    patterns.add<ExpandMulSIExtendedToWide>(patterns.getContext());
+  }
   // Make sure we expand any `arith.mulsi_extended` before going to the LLVM
   // dialect.
   if (use32BitImpl) {
