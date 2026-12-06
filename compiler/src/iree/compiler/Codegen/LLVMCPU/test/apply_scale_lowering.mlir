@@ -228,3 +228,241 @@ hal.executable private @apply_scale_zve32f {
 //       CHECK:   %[[MULLOW:.*]] = llvm.mul %[[LHS]], %[[RHS]] : vector<2xi32>
 //       CHECK:   %[[SHR:.*]]    = llvm.lshr %[[MULEXT]], %{{.*}} : vector<2xi64>
 //  CHECK-NEXT:   llvm.trunc %[[SHR]] : vector<2xi64> to vector<2xi32>
+
+// -----
+
+#pipeline_layout = #hal.pipeline.layout<bindings = [
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>
+]>
+#executable_target_embedded_elf_arm_64_ = #hal.executable.target<"llvm-cpu", "embedded-elf-arm_64", {
+  cpu_features = "+neon",
+  data_layout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
+  native_vector_size = 16 : index,
+  target_triple = "aarch64-none-elf"
+}>
+#translation = #iree_codegen.translation_info<pipeline = #iree_cpu.pipeline<DoubleTilingExpert>>
+hal.executable private @apply_scale_neon_double_round {
+  hal.executable.variant public @embedded_elf_arm_64 target(#executable_target_embedded_elf_arm_64_) {
+    hal.executable.export public @apply_scale_neon_double_round ordinal(0) layout(#pipeline_layout) count(%arg0: !hal.device) -> (index, index, index) {
+      %c1 = arith.constant 1 : index
+      hal.return %c1, %c1, %c1 : index, index, index
+    } attributes {translation_info = #translation}
+    builtin.module {
+      func.func @apply_scale_neon_double_round() {
+        %c0 = arith.constant 0 : index
+        %0 = hal.interface.binding.subspan layout(#pipeline_layout) binding(0) alignment(64) offset(%c0) : memref<16xi32>
+        %1 = hal.interface.binding.subspan layout(#pipeline_layout) binding(1) alignment(64) offset(%c0) : memref<16xi32>
+        %2 = hal.interface.binding.subspan layout(#pipeline_layout) binding(2) alignment(64) offset(%c0) : memref<16xi8>
+        %3 = hal.interface.binding.subspan layout(#pipeline_layout) binding(3) alignment(64) offset(%c0) : memref<16xi32>
+        %value = vector.load %0[%c0] : memref<16xi32>, vector<4xi32>
+        %multiplier = vector.load %1[%c0] : memref<16xi32>, vector<4xi32>
+        %shift = vector.load %2[%c0] : memref<16xi8>, vector<4xi8>
+        %result = tosa.apply_scale %value, %multiplier, %shift rounding_mode<DOUBLE_ROUND> : (vector<4xi32>, vector<4xi32>, vector<4xi8>) -> vector<4xi32>
+        vector.store %result, %3[%c0] : memref<16xi32>, vector<4xi32>
+        return
+      }
+    }
+  }
+}
+
+// On AArch64, fixed i32 vectors stay in 32-bit lanes: the value is shifted left
+// by max(31 - shift, 0), multiplied with sqrdmulh, and shifted right with
+// rounding by srshl. The add is the correction for TOSA's double rounding.
+// CHECK-LABEL: llvm.func @apply_scale_neon_double_round
+//       CHECK:   %[[D:.+]] = llvm.sub %{{.+}}, %{{.+}} : vector<4xi32>
+//       CHECK:   %[[LEFT:.+]] = llvm.intr.smax(%[[D]], %{{.+}})
+//       CHECK:   %[[X:.+]] = llvm.shl %{{.+}}, %[[LEFT]]
+//       CHECK:   %[[Q:.+]] = llvm.call_intrinsic "llvm.aarch64.neon.sqrdmulh"(%[[X]], %{{.+}})
+//       CHECK:   %[[Q_DOUBLE:.+]] = llvm.add %[[Q]], %{{.+}}
+//       CHECK:   %[[RIGHT:.+]] = llvm.intr.smin(%[[D]], %{{.+}})
+//       CHECK:   %[[RESULT:.+]] = llvm.call_intrinsic "llvm.aarch64.neon.srshl"(%[[Q_DOUBLE]], %[[RIGHT]])
+//       CHECK:   llvm.store %[[RESULT]]
+
+// -----
+
+#pipeline_layout = #hal.pipeline.layout<bindings = [
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>
+]>
+#executable_target_embedded_elf_arm_64_ = #hal.executable.target<"llvm-cpu", "embedded-elf-arm_64", {
+  cpu_features = "+neon",
+  data_layout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
+  native_vector_size = 16 : index,
+  target_triple = "aarch64-none-elf"
+}>
+#translation = #iree_codegen.translation_info<pipeline = #iree_cpu.pipeline<DoubleTilingExpert>>
+hal.executable private @apply_scale_neon_single_round {
+  hal.executable.variant public @embedded_elf_arm_64 target(#executable_target_embedded_elf_arm_64_) {
+    hal.executable.export public @apply_scale_neon_single_round ordinal(0) layout(#pipeline_layout) count(%arg0: !hal.device) -> (index, index, index) {
+      %c1 = arith.constant 1 : index
+      hal.return %c1, %c1, %c1 : index, index, index
+    } attributes {translation_info = #translation}
+    builtin.module {
+      func.func @apply_scale_neon_single_round() {
+        %c0 = arith.constant 0 : index
+        %0 = hal.interface.binding.subspan layout(#pipeline_layout) binding(0) alignment(64) offset(%c0) : memref<16xi32>
+        %1 = hal.interface.binding.subspan layout(#pipeline_layout) binding(1) alignment(64) offset(%c0) : memref<16xi32>
+        %2 = hal.interface.binding.subspan layout(#pipeline_layout) binding(2) alignment(64) offset(%c0) : memref<16xi8>
+        %3 = hal.interface.binding.subspan layout(#pipeline_layout) binding(3) alignment(64) offset(%c0) : memref<16xi32>
+        %value = vector.load %0[%c0] : memref<16xi32>, vector<4xi32>
+        %multiplier = vector.load %1[%c0] : memref<16xi32>, vector<4xi32>
+        %shift = vector.load %2[%c0] : memref<16xi8>, vector<4xi8>
+        %result = tosa.apply_scale %value, %multiplier, %shift rounding_mode<SINGLE_ROUND> : (vector<4xi32>, vector<4xi32>, vector<4xi8>) -> vector<4xi32>
+        vector.store %result, %3[%c0] : memref<16xi32>, vector<4xi32>
+        return
+      }
+    }
+  }
+}
+
+// With single rounding, lanes with shift > 31 take the truncating multiply, so
+// that only the final shift rounds.
+// CHECK-LABEL: llvm.func @apply_scale_neon_single_round
+//       CHECK:   %[[IS_LONG:.+]] = llvm.icmp "slt"
+//       CHECK:   %[[X:.+]] = llvm.shl
+//       CHECK:   %[[ROUNDED:.+]] = llvm.call_intrinsic "llvm.aarch64.neon.sqrdmulh"(%[[X]], %[[MULTIPLIER:.+]]) :
+//       CHECK:   %[[TRUNCATED:.+]] = llvm.call_intrinsic "llvm.aarch64.neon.sqdmulh"(%[[X]], %[[MULTIPLIER]])
+//       CHECK:   %[[Q:.+]] = llvm.select %[[IS_LONG]], %[[TRUNCATED]], %[[ROUNDED]]
+//       CHECK:   llvm.call_intrinsic "llvm.aarch64.neon.srshl"(%[[Q]], %{{.+}})
+
+// -----
+
+#pipeline_layout = #hal.pipeline.layout<bindings = [
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>
+]>
+#executable_target_embedded_elf_arm_64_ = #hal.executable.target<"llvm-cpu", "embedded-elf-arm_64", {
+  cpu_features = "+neon",
+  data_layout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
+  native_vector_size = 16 : index,
+  target_triple = "aarch64-none-elf"
+}>
+#translation = #iree_codegen.translation_info<pipeline = #iree_cpu.pipeline<DoubleTilingExpert>>
+hal.executable private @apply_scale_neon_chunks {
+  hal.executable.variant public @embedded_elf_arm_64 target(#executable_target_embedded_elf_arm_64_) {
+    hal.executable.export public @apply_scale_neon_chunks ordinal(0) layout(#pipeline_layout) count(%arg0: !hal.device) -> (index, index, index) {
+      %c1 = arith.constant 1 : index
+      hal.return %c1, %c1, %c1 : index, index, index
+    } attributes {translation_info = #translation}
+    builtin.module {
+      func.func @apply_scale_neon_chunks() {
+        %c0 = arith.constant 0 : index
+        %0 = hal.interface.binding.subspan layout(#pipeline_layout) binding(0) alignment(64) offset(%c0) : memref<16xi32>
+        %1 = hal.interface.binding.subspan layout(#pipeline_layout) binding(1) alignment(64) offset(%c0) : memref<16xi32>
+        %2 = hal.interface.binding.subspan layout(#pipeline_layout) binding(2) alignment(64) offset(%c0) : memref<16xi8>
+        %3 = hal.interface.binding.subspan layout(#pipeline_layout) binding(3) alignment(64) offset(%c0) : memref<16xi32>
+        %value_1d = vector.load %0[%c0] : memref<16xi32>, vector<16xi32>
+        %multiplier_1d = vector.load %1[%c0] : memref<16xi32>, vector<16xi32>
+        %shift_1d = vector.load %2[%c0] : memref<16xi8>, vector<16xi8>
+        %value = vector.shape_cast %value_1d : vector<16xi32> to vector<2x8xi32>
+        %multiplier = vector.shape_cast %multiplier_1d : vector<16xi32> to vector<2x8xi32>
+        %shift = vector.shape_cast %shift_1d : vector<16xi8> to vector<2x8xi8>
+        %result = tosa.apply_scale %value, %multiplier, %shift rounding_mode<DOUBLE_ROUND> : (vector<2x8xi32>, vector<2x8xi32>, vector<2x8xi8>) -> vector<2x8xi32>
+        %result_1d = vector.shape_cast %result : vector<2x8xi32> to vector<16xi32>
+        vector.store %result_1d, %3[%c0] : memref<16xi32>, vector<16xi32>
+        return
+      }
+    }
+  }
+}
+
+// Wider and n-D vectors are lowered in chunks of 4 lanes.
+// CHECK-LABEL: llvm.func @apply_scale_neon_chunks
+//   CHECK-NOT:   xi64>
+// CHECK-COUNT-4: llvm.call_intrinsic "llvm.aarch64.neon.sqrdmulh"({{.+}}) : (vector<4xi32>, vector<4xi32>) -> vector<4xi32>
+//   CHECK-NOT:   xi64>
+
+// -----
+
+#pipeline_layout = #hal.pipeline.layout<bindings = [
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>
+]>
+#executable_target_embedded_elf_arm_64_ = #hal.executable.target<"llvm-cpu", "embedded-elf-arm_64", {
+  cpu_features = "+neon",
+  data_layout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
+  native_vector_size = 16 : index,
+  target_triple = "aarch64-none-elf"
+}>
+#translation = #iree_codegen.translation_info<pipeline = #iree_cpu.pipeline<DoubleTilingExpert>>
+hal.executable private @apply_scale_neon_unsupported_lanes {
+  hal.executable.variant public @embedded_elf_arm_64 target(#executable_target_embedded_elf_arm_64_) {
+    hal.executable.export public @apply_scale_neon_unsupported_lanes ordinal(0) layout(#pipeline_layout) count(%arg0: !hal.device) -> (index, index, index) {
+      %c1 = arith.constant 1 : index
+      hal.return %c1, %c1, %c1 : index, index, index
+    } attributes {translation_info = #translation}
+    builtin.module {
+      func.func @apply_scale_neon_unsupported_lanes() {
+        %c0 = arith.constant 0 : index
+        %0 = hal.interface.binding.subspan layout(#pipeline_layout) binding(0) alignment(64) offset(%c0) : memref<16xi32>
+        %1 = hal.interface.binding.subspan layout(#pipeline_layout) binding(1) alignment(64) offset(%c0) : memref<16xi32>
+        %2 = hal.interface.binding.subspan layout(#pipeline_layout) binding(2) alignment(64) offset(%c0) : memref<16xi8>
+        %3 = hal.interface.binding.subspan layout(#pipeline_layout) binding(3) alignment(64) offset(%c0) : memref<16xi32>
+        %value = vector.load %0[%c0] : memref<16xi32>, vector<2xi32>
+        %multiplier = vector.load %1[%c0] : memref<16xi32>, vector<2xi32>
+        %shift = vector.load %2[%c0] : memref<16xi8>, vector<2xi8>
+        %result = tosa.apply_scale %value, %multiplier, %shift rounding_mode<DOUBLE_ROUND> : (vector<2xi32>, vector<2xi32>, vector<2xi8>) -> vector<2xi32>
+        vector.store %result, %3[%c0] : memref<16xi32>, vector<2xi32>
+        return
+      }
+    }
+  }
+}
+
+// Vectors whose lane count is not a multiple of 4 keep the 64-bit lowering.
+// CHECK-LABEL: llvm.func @apply_scale_neon_unsupported_lanes
+//   CHECK-NOT:   llvm.aarch64.neon
+//       CHECK:   llvm.ashr %{{.+}}, %{{.+}} : vector<2xi64>
+
+// -----
+
+#pipeline_layout = #hal.pipeline.layout<bindings = [
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>,
+  #hal.pipeline.binding<storage_buffer>
+]>
+#executable_target_embedded_elf_arm_64_ = #hal.executable.target<"llvm-cpu", "embedded-elf-arm_64", {
+  cpu_features = "+sve",
+  data_layout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
+  native_vector_size = 16 : index,
+  target_triple = "aarch64-none-elf"
+}>
+#translation = #iree_codegen.translation_info<pipeline = #iree_cpu.pipeline<DoubleTilingExpert>>
+hal.executable private @apply_scale_scalable {
+  hal.executable.variant public @embedded_elf_arm_64 target(#executable_target_embedded_elf_arm_64_) {
+    hal.executable.export public @apply_scale_scalable ordinal(0) layout(#pipeline_layout) count(%arg0: !hal.device) -> (index, index, index) {
+      %c1 = arith.constant 1 : index
+      hal.return %c1, %c1, %c1 : index, index, index
+    } attributes {translation_info = #translation}
+    builtin.module {
+      func.func @apply_scale_scalable() {
+        %c0 = arith.constant 0 : index
+        %0 = hal.interface.binding.subspan layout(#pipeline_layout) binding(0) alignment(64) offset(%c0) : memref<16xi32>
+        %1 = hal.interface.binding.subspan layout(#pipeline_layout) binding(1) alignment(64) offset(%c0) : memref<16xi32>
+        %2 = hal.interface.binding.subspan layout(#pipeline_layout) binding(2) alignment(64) offset(%c0) : memref<16xi8>
+        %3 = hal.interface.binding.subspan layout(#pipeline_layout) binding(3) alignment(64) offset(%c0) : memref<16xi32>
+        %value = vector.load %0[%c0] : memref<16xi32>, vector<[4]xi32>
+        %multiplier = vector.load %1[%c0] : memref<16xi32>, vector<[4]xi32>
+        %shift = vector.load %2[%c0] : memref<16xi8>, vector<[4]xi8>
+        %result = tosa.apply_scale %value, %multiplier, %shift rounding_mode<DOUBLE_ROUND> : (vector<[4]xi32>, vector<[4]xi32>, vector<[4]xi8>) -> vector<[4]xi32>
+        vector.store %result, %3[%c0] : memref<16xi32>, vector<[4]xi32>
+        return
+      }
+    }
+  }
+}
+
+// Scalable vectors keep the 64-bit lowering.
+// CHECK-LABEL: llvm.func @apply_scale_scalable
+//   CHECK-NOT:   llvm.aarch64.neon
+//       CHECK:   llvm.ashr %{{.+}}, %{{.+}} : vector<[4]xi64>
