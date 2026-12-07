@@ -131,6 +131,8 @@ int main(int argc, char** argv) {
 #elif defined(IREE_ARCH_X86_64)
   iree_uk_benchmark_register_conv_nchwc(IREE_UK_FLAG_CONV_NCHWC_TYPE_F32F32F32,
                                         16, 16, "avx512_base");
+  iree_uk_benchmark_register_conv_nchwc(IREE_UK_FLAG_CONV_NCHWC_TYPE_F32F32F32,
+                                        32, 16, "avx512_base");
 #endif
   // Generic fallback (no CPU features), for comparison against the arch tile.
   // No arch provides a baseline 16x16 tile, so this always selects the generic

@@ -233,6 +233,9 @@ static void iree_uk_test_conv_nchwc_for_tile_params(iree_uk_test_t* test,
       {1, 1, 2, 2, 1, 3, 0, 1, 1},  // FW = 0
       // Regular cases.
       {1, 1, 1, 1, 1, 1, 1, 1, 1},
+      {1, 1, 1, 7, 1, 1, 1, 1, 1},
+      {1, 1, 1, 8, 1, 1, 1, 1, 1},
+      {1, 1, 1, 9, 1, 1, 1, 1, 1},
       {1, 1, 1, 15, 1, 1, 1, 1, 1},
       {1, 1, 1, 16, 1, 1, 1, 1, 1},
       {1, 1, 1, 17, 1, 1, 1, 1, 1},
@@ -308,6 +311,8 @@ int main(int argc, char** argv) {
   iree_uk_test_conv_nchwc(IREE_UK_FLAG_CONV_NCHWC_TYPE_F32F32F32, 8, 8, "");
 #elif defined(IREE_ARCH_X86_64)
   iree_uk_test_conv_nchwc(IREE_UK_FLAG_CONV_NCHWC_TYPE_F32F32F32, 16, 16,
+                          "avx512_base");
+  iree_uk_test_conv_nchwc(IREE_UK_FLAG_CONV_NCHWC_TYPE_F32F32F32, 32, 16,
                           "avx512_base");
 #endif
 

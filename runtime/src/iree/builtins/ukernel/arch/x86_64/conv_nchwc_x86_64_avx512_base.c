@@ -116,3 +116,121 @@ void iree_uk_conv_nchwc_tile_f32f32f32_16x16x16_x86_64_avx512_base(
 #undef OW_TILE
 #undef K0
 #undef C0
+
+// AVX-512 tile kernel with a 32-wide output channel block.
+//
+// Computes one output panel of shape [OW_TILE=8, k0=32] per call.
+//
+// Strategy:
+//   - 16 ZMM accumulators, two per output-width position, which together hold
+//   a k0-wide OC block.
+//   - For each (ic_outer, fh, fw, ci):
+//       load two ZMM containing k0 output-channel values for fixed (ic_outer,
+//       fh, fw, ci), broadcast scalar input value at (ow, fw, ci) and FMA into
+//       both accumulators of each OW position.
+//
+// Compared to the 16x16x16 tile above, every broadcast input value feeds two
+// FMAs instead of one: 16 FMAs take 2 filter loads and 8 broadcasts instead of
+// 1 filter load and 16 broadcasts.
+//
+// Tile shapes: OW_TILE=8, k0=32, c0=16.
+#define OW_TILE 8
+#define K0 32
+#define C0 16
+
+IREE_UK_ATTRIBUTE_ALWAYS_INLINE static inline void
+iree_uk_conv_nchwc_tile_f32f32f32_8x32x16_x86_64_avx512_base_impl(
+    float* IREE_UK_RESTRICT out_ptr, const float* IREE_UK_RESTRICT in_ptr,
+    const float* IREE_UK_RESTRICT f_ptr,
+    const iree_uk_conv_nchwc_params_t* params, iree_uk_index_t ow_count) {
+  const iree_uk_index_t IC_outer = params->IC_outer;
+  const iree_uk_index_t FH = params->FH;
+  const iree_uk_index_t FW = params->FW;
+  const iree_uk_index_t in_pos_stride = (iree_uk_index_t)params->stride_w * C0;
+  const iree_uk_index_t in_stride_h = params->input_stride_h;
+  const iree_uk_index_t in_stride_ic_outer = params->input_stride_ic_outer;
+  const iree_uk_index_t f_stride_fw = (iree_uk_index_t)C0 * K0;
+  const iree_uk_index_t f_stride_fh = params->filter_stride_fh;
+  const iree_uk_index_t f_stride_ic_outer = params->filter_stride_ic_outer;
+
+  // acc_lo[i] holds output channels 0..15 of OW position i, acc_hi[i] holds
+  // output channels 16..31.
+  __m512 acc_lo[OW_TILE];
+  __m512 acc_hi[OW_TILE];
+  if (params->flags & IREE_UK_FLAG_CONV_NCHWC_ACCUMULATE) {
+    IREE_UK_UNROLL for (int i = 0; i < OW_TILE; ++i) {
+      if (i < ow_count) {
+        acc_lo[i] = _mm512_loadu_ps(out_ptr + i * K0);
+        acc_hi[i] = _mm512_loadu_ps(out_ptr + i * K0 + 16);
+      } else {
+        acc_lo[i] = _mm512_setzero_ps();
+        acc_hi[i] = _mm512_setzero_ps();
+      }
+    }
+  } else {
+    IREE_UK_UNROLL for (int i = 0; i < OW_TILE; ++i) {
+      acc_lo[i] = _mm512_setzero_ps();
+      acc_hi[i] = _mm512_setzero_ps();
+    }
+  }
+
+  for (iree_uk_index_t ic_o = 0; ic_o < IC_outer; ++ic_o) {
+    const float* in_ic = in_ptr + ic_o * in_stride_ic_outer;
+    const float* f_ic = f_ptr + ic_o * f_stride_ic_outer;
+
+    for (iree_uk_index_t fh = 0; fh < FH; ++fh) {
+      const float* in_h = in_ic + fh * in_stride_h;
+      const float* f_h = f_ic + fh * f_stride_fh;
+
+      for (iree_uk_index_t fw = 0; fw < FW; ++fw) {
+        const float* f_fw = f_h + fw * f_stride_fw;
+        const float* in_fw = in_h + fw * C0;
+        for (int ci = 0; ci < C0; ++ci) {
+          // Load filter[ci, 0:k0].
+          __m512 f_lo = _mm512_loadu_ps(f_fw + ci * K0);
+          __m512 f_hi = _mm512_loadu_ps(f_fw + ci * K0 + 16);
+
+          // Broadcast input[..., ci] for each output position and FMA into
+          // both halves of the OC block.
+          IREE_UK_UNROLL for (int i = 0; i < OW_TILE; ++i) {
+            if (i < ow_count) {
+              __m512 in_bc = _mm512_set1_ps(in_fw[i * in_pos_stride + ci]);
+              acc_lo[i] = _mm512_fmadd_ps(in_bc, f_lo, acc_lo[i]);
+              acc_hi[i] = _mm512_fmadd_ps(in_bc, f_hi, acc_hi[i]);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  IREE_UK_UNROLL for (int i = 0; i < OW_TILE; ++i) {
+    if (i < ow_count) {
+      _mm512_storeu_ps(out_ptr + i * K0, acc_lo[i]);
+      _mm512_storeu_ps(out_ptr + i * K0 + 16, acc_hi[i]);
+    }
+  }
+}
+
+void iree_uk_conv_nchwc_tile_f32f32f32_8x32x16_x86_64_avx512_base(
+    void* IREE_UK_RESTRICT output_panel,
+    const void* IREE_UK_RESTRICT input_panel,
+    const void* IREE_UK_RESTRICT filter_panel,
+    const iree_uk_conv_nchwc_params_t* params) {
+  IREE_UK_ASSERT(params->ow_count > 0 && params->ow_count <= OW_TILE);
+  float* IREE_UK_RESTRICT out_ptr = (float*)output_panel;
+  const float* IREE_UK_RESTRICT in_ptr = (const float*)input_panel;
+  const float* IREE_UK_RESTRICT f_ptr = (const float*)filter_panel;
+  // Same full-tile and tail split as the 16x16x16 tile above.
+  if (params->ow_count == OW_TILE) {
+    iree_uk_conv_nchwc_tile_f32f32f32_8x32x16_x86_64_avx512_base_impl(
+        out_ptr, in_ptr, f_ptr, params, OW_TILE);
+  } else {
+    iree_uk_conv_nchwc_tile_f32f32f32_8x32x16_x86_64_avx512_base_impl(
+        out_ptr, in_ptr, f_ptr, params, params->ow_count);
+  }
+}
+
+#undef OW_TILE
+#undef K0
+#undef C0
