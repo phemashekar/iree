@@ -3193,12 +3193,18 @@ setConvDataTiledGenericRootConfig(mlir::FunctionOpInterface entryPointFn,
   //   carries one accumulator vector per OW element to hide FMA latency.
   //   Use k0 as the OW tile size for now; it matches the desired
   //   accumulator count on current targets (16 for AVX-512, 8 for NEON).
+  //   The 32-wide AVX-512 tile carries two accumulator vectors per OW element,
+  //   so it takes 8 OW elements for the same 16 accumulators.
   //   TODO(phemashekar): Derive this directly from the target register budget
   //   instead.
   // - Vectorize across the data-tiling inner dims oc_inner (k0) and
   //   ic_inner (c0).
+  int64_t owTileSize = k0;
+  if (targetAttr && isX86_64(targetAttr.getConfiguration()) && k0 == 32) {
+    owTileSize = 8;
+  }
   SmallVector<int64_t> vecTileSizes(9, 1);
-  vecTileSizes[3] = k0;
+  vecTileSizes[3] = owTileSize;
   vecTileSizes[7] = k0;
   vecTileSizes[8] = c0;
   setAlwaysVectorizeSizes(convOp, vecTileSizes);

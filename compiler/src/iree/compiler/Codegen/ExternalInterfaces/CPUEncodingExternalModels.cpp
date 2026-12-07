@@ -1635,7 +1635,12 @@ static SmallVector<TileOCxIC> enumerateConvTileX86_64(TypeRange elementTypes,
   // the ukernel are specific to 32-bit float lanes.
   if (inputElem.isF32() && filterElem.isF32() && outputElem.isF32()) {
     if (hasFeature(config, "+avx512f")) {
-      return {TileOCxIC{16, 16}}; // Aim to use VFMADD* (zmm).
+      // Both tiles use 16 zmm accumulators. The 32-wide one comes first: each
+      // broadcast input value feeds two VFMADD* instead of one.
+      return {
+          TileOCxIC{32, 16}, // Aim to use VFMADD* (zmm), 8 OW x 2 zmm.
+          TileOCxIC{16, 16}, // Aim to use VFMADD* (zmm), 16 OW x 1 zmm.
+      };
     }
   }
 
@@ -1656,6 +1661,32 @@ enumerateCPUConvTiles(IREE::Encoding::EncodingAttr encoding,
 
   // Fallback - no architecture-optimized tile size for this case.
   return {};
+}
+
+/// Returns the best TileOCxIC from the `enumeratedTiles` pool, which is ordered
+/// by preference: the first tile among those that pad the channels the least.
+/// `numOutputChannels` and `numInputChannels` can be dynamic, in which case the
+/// padding of that dimension is not taken into account.
+static TileOCxIC chooseConvTile(ArrayRef<TileOCxIC> enumeratedTiles,
+                                int64_t numOutputChannels,
+                                int64_t numInputChannels) {
+  assert(!enumeratedTiles.empty() && "expected at least one tile");
+  auto paddedSize = [](int64_t size, int64_t tileSize) -> int64_t {
+    return ShapedType::isDynamic(size) ? 1 : llvm::alignTo(size, tileSize);
+  };
+  TileOCxIC bestTile = enumeratedTiles.front();
+  int64_t bestPaddedSize = INT64_MAX;
+  for (TileOCxIC tile : enumeratedTiles) {
+    // The reduction work of every output position scales with the padded
+    // number of output channels times the padded number of input channels.
+    int64_t paddedChannels = paddedSize(numOutputChannels, tile.OC) *
+                             paddedSize(numInputChannels, tile.IC);
+    if (paddedChannels < bestPaddedSize) {
+      bestTile = tile;
+      bestPaddedSize = paddedChannels;
+    }
+  }
+  return bestTile;
 }
 
 struct CPUEncodingPackedLayoutMaterializerAttr
@@ -1693,7 +1724,18 @@ struct CPUEncodingPackedLayoutMaterializerAttr
       if (tiles.empty()) {
         return info;
       }
-      TileOCxIC tile = tiles[0];
+      // All operands of a convolution carry the same iteration sizes, so they
+      // agree on the tile.
+      SmallVector<int64_t> iterationSizes = encoding.getIterationSizesArray();
+      auto getChannels = [&](ArrayRef<unsigned> channelDims) -> int64_t {
+        if (channelDims.size() != 1 ||
+            channelDims[0] >= iterationSizes.size()) {
+          return ShapedType::kDynamic;
+        }
+        return iterationSizes[channelDims[0]];
+      };
+      TileOCxIC tile = chooseConvTile(tiles, getChannels(cDims->outputChannel),
+                                      getChannels(cDims->inputChannel));
       FailureOr<MaterializeEncodingInfo> maybeInfo =
           IREE::Codegen::getEncodingInfoForConv(encoding, tile);
       if (failed(maybeInfo)) {

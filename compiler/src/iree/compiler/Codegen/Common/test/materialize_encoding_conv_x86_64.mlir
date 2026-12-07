@@ -804,3 +804,99 @@ func.func @conv2d_dilated_unsupported_identity(
 // CHECK-SAME:      outs(%[[OUT]] : tensor<1x12x12x8xf32>)
 // CHECK-NOT:     linalg.unpack
 // CHECK:         return %[[CONV]]
+
+// -----
+
+// Tile choice on AVX-512. The 32-wide OC tile is used when it does not pad the
+// channels more than the 16-wide one, and all operands agree on the tile.
+
+#tile_choice_map_in  = affine_map<(n, oh, ow, oc, fh, fw, ic) -> (n, oh + fh, ow + fw, ic)>
+#tile_choice_map_f   = affine_map<(n, oh, ow, oc, fh, fw, ic) -> (fh, fw, ic, oc)>
+#tile_choice_map_out = affine_map<(n, oh, ow, oc, fh, fw, ic) -> (n, oh, ow, oc)>
+
+// 64 output channels: neither tile pads, so the 32-wide tile is chosen.
+
+#encoding_oc64_input = #iree_encoding.encoding<operand_index = 0, op_type = conv,
+  element_types = [f32, f32, f32],
+  user_indexing_maps = [#tile_choice_map_in, #tile_choice_map_f, #tile_choice_map_out],
+  iteration_sizes = [1, 14, 14, 64, 3, 3, 16]>
+#encoding_oc64_filter = #iree_encoding.encoding<operand_index = 1, op_type = conv,
+  element_types = [f32, f32, f32],
+  user_indexing_maps = [#tile_choice_map_in, #tile_choice_map_f, #tile_choice_map_out],
+  iteration_sizes = [1, 14, 14, 64, 3, 3, 16]>
+#encoding_oc64_output = #iree_encoding.encoding<operand_index = 2, op_type = conv,
+  element_types = [f32, f32, f32],
+  user_indexing_maps = [#tile_choice_map_in, #tile_choice_map_f, #tile_choice_map_out],
+  iteration_sizes = [1, 14, 14, 64, 3, 3, 16]>
+
+func.func @conv_tile_choice_oc64(
+    %input: tensor<1x16x16x16xf32>, %filter: tensor<3x3x16x64xf32>,
+    %output: tensor<1x14x14x64xf32, #encoding_oc64_output>)
+    -> (tensor<1x16x16x16xf32, #encoding_oc64_input>,
+        tensor<3x3x16x64xf32, #encoding_oc64_filter>, tensor<1x14x14x64xf32>)
+    attributes {
+  hal.executable.target = #hal.executable.target<"llvm-cpu", "xyz",
+      {target_triple="x86_64-xyz-xyz", cpu_features="+avx512f",
+       iree.encoding.resolver = #iree_cpu.cpu_encoding_resolver<>}>
+} {
+  %0 = iree_encoding.set_encoding %input
+       : tensor<1x16x16x16xf32> -> tensor<1x16x16x16xf32, #encoding_oc64_input>
+  %1 = iree_encoding.set_encoding %filter
+       : tensor<3x3x16x64xf32> -> tensor<3x3x16x64xf32, #encoding_oc64_filter>
+  %2 = iree_encoding.unset_encoding %output
+       : tensor<1x14x14x64xf32, #encoding_oc64_output> -> tensor<1x14x14x64xf32>
+  return %0, %1, %2 : tensor<1x16x16x16xf32, #encoding_oc64_input>,
+      tensor<3x3x16x64xf32, #encoding_oc64_filter>, tensor<1x14x14x64xf32>
+}
+// CHECK-LABEL: func.func @conv_tile_choice_oc64
+// CHECK-SAME:    %[[INPUT:[a-zA-Z0-9]+]]: tensor<1x16x16x16xf32>
+// CHECK-SAME:    %[[FILTER:[a-zA-Z0-9]+]]: tensor<3x3x16x64xf32>
+// CHECK-SAME:    %[[OUTPUT:[a-zA-Z0-9]+]]: tensor<1x2x14x14x32xf32>
+// CHECK:         linalg.pack %[[INPUT]]
+// CHECK-SAME:      inner_tiles = [16]
+// CHECK-SAME:      : tensor<1x16x16x16xf32> -> tensor<1x1x16x16x16xf32>
+// CHECK:         linalg.pack %[[FILTER]]
+// CHECK-SAME:      inner_dims_pos = [2, 3]
+// CHECK-SAME:      inner_tiles = [16, 32]
+// CHECK-SAME:      : tensor<3x3x16x64xf32> -> tensor<2x1x3x3x16x32xf32>
+// CHECK:         linalg.unpack %[[OUTPUT]]
+// CHECK-SAME:      inner_tiles = [32]
+// CHECK-SAME:      : tensor<1x2x14x14x32xf32> -> tensor<1x14x14x64xf32>
+
+// 48 output channels: the 32-wide tile would pad them to 64, so the 16-wide
+// tile is chosen.
+
+#encoding_oc48_filter = #iree_encoding.encoding<operand_index = 1, op_type = conv,
+  element_types = [f32, f32, f32],
+  user_indexing_maps = [#tile_choice_map_in, #tile_choice_map_f, #tile_choice_map_out],
+  iteration_sizes = [1, 14, 14, 48, 3, 3, 16]>
+#encoding_oc48_output = #iree_encoding.encoding<operand_index = 2, op_type = conv,
+  element_types = [f32, f32, f32],
+  user_indexing_maps = [#tile_choice_map_in, #tile_choice_map_f, #tile_choice_map_out],
+  iteration_sizes = [1, 14, 14, 48, 3, 3, 16]>
+
+func.func @conv_tile_choice_oc48(
+    %filter: tensor<3x3x16x48xf32>,
+    %output: tensor<1x14x14x48xf32, #encoding_oc48_output>)
+    -> (tensor<3x3x16x48xf32, #encoding_oc48_filter>, tensor<1x14x14x48xf32>)
+    attributes {
+  hal.executable.target = #hal.executable.target<"llvm-cpu", "xyz",
+      {target_triple="x86_64-xyz-xyz", cpu_features="+avx512f",
+       iree.encoding.resolver = #iree_cpu.cpu_encoding_resolver<>}>
+} {
+  %0 = iree_encoding.set_encoding %filter
+       : tensor<3x3x16x48xf32> -> tensor<3x3x16x48xf32, #encoding_oc48_filter>
+  %1 = iree_encoding.unset_encoding %output
+       : tensor<1x14x14x48xf32, #encoding_oc48_output> -> tensor<1x14x14x48xf32>
+  return %0, %1 : tensor<3x3x16x48xf32, #encoding_oc48_filter>,
+      tensor<1x14x14x48xf32>
+}
+// CHECK-LABEL: func.func @conv_tile_choice_oc48
+// CHECK-SAME:    %[[FILTER:[a-zA-Z0-9]+]]: tensor<3x3x16x48xf32>
+// CHECK-SAME:    %[[OUTPUT:[a-zA-Z0-9]+]]: tensor<1x3x14x14x16xf32>
+// CHECK:         linalg.pack %[[FILTER]]
+// CHECK-SAME:      inner_tiles = [16, 16]
+// CHECK-SAME:      : tensor<3x3x16x48xf32> -> tensor<3x1x3x3x16x16xf32>
+// CHECK:         linalg.unpack %[[OUTPUT]]
+// CHECK-SAME:      inner_tiles = [16]
+// CHECK-SAME:      : tensor<1x3x14x14x16xf32> -> tensor<1x14x14x48xf32>
